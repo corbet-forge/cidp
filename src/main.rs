@@ -2,7 +2,8 @@
 //!
 //! * `validate`: the declaration alone (with the placement: its agreement with it).
 //! * `plan`: GET only; one JSON line per change and per drift, then a summary; exit 3 on drift.
-//! * `apply`, `check`: not yet ported.
+//! * `apply`: the plan's changes for organizations and repositories, each read back (the rest, and the verdict of
+//!   `--state-dir`, not yet); `check`: not yet ported.
 //! * `forbidden-list`: the forge guard's list, one `owner/repo commit` line per forbidden commit.
 //!
 //! Exit status: 0 done; 1 the run failed; 2 a usage error or a mode not yet ported; 3 drift.
@@ -14,6 +15,8 @@ mod validate;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_repos;
 
 use clap::{Parser, ValueEnum};
 use declaration::{Declaration, Placement, DECLARATION, PLACEMENT};
@@ -34,7 +37,7 @@ enum Mode {
     Validate,
     /// GET only: one JSON line per change an apply would make and per drift, then a summary; exit 3 on drift
     Plan,
-    /// The plan's changes through the API, each read back (not yet ported)
+    /// The plan's changes through the API, each read back (organizations and repositories only so far)
     Apply,
     /// The ccid gate: declaration, ccid policy and live visibility agree on every location (not yet ported)
     Check,
@@ -135,7 +138,19 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Mode::Apply => not_yet("apply", "slices 3 to 7"),
+        Mode::Apply => {
+            if cli.state_dir.is_some() {
+                // with a state directory apply is a unit that always exits 0 and publishes a verdict
+                return not_yet("apply with --state-dir (the verdict)", "slice 7");
+            }
+            if !cli.only.is_empty() {
+                return not_yet("--only", "slice 7");
+            }
+            if cli.rotate_hook_secrets {
+                return not_yet("--rotate-hook-secrets", "slice 4");
+            }
+            apply_mode(&cli, &declaration, &placement)
+        }
         Mode::Check => not_yet("check", "slice 7"),
         Mode::Plan => {
             if !cli.only.is_empty() {
@@ -146,37 +161,75 @@ fn main() -> ExitCode {
     }
 }
 
-fn plan_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> ExitCode {
-    let token = match secrets::token(&cli.secrets, cli.token_dir.as_deref(), "forgejo") {
-        Ok(t) => t,
-        Err(e) => return fail(e),
-    };
+/// The one paced client of a run (a redirect is read as moved, never followed), the forge and the token.
+fn client(
+    cli: &Cli,
+) -> Result<
+    (
+        cidf::http::Paced<cidf::http::Client>,
+        cidf::Forge,
+        cidf::Token,
+    ),
+    String,
+> {
+    let token = secrets::token(&cli.secrets, cli.token_dir.as_deref(), "forgejo")?;
     let client = cidf::http::Client::with(cidf::http::Settings {
         user_agent: format!("cidp/{}", env!("CARGO_PKG_VERSION")),
         timeout: Duration::from_secs(30),
-        // a moved repository is read as moved, never followed
         redirects: cidf::http::Redirects::None,
         https_only: true,
         ..cidf::http::Settings::default()
     });
-    let forge = match cidf::Forge::new(cidf::Kind::Forgejo, FORGE) {
-        Ok(f) => f,
+    let forge = cidf::Forge::new(cidf::Kind::Forgejo, FORGE).map_err(|e| e.to_string())?;
+    Ok((cidf::http::Paced::new(client, PACE), forge, token))
+}
+
+const NOT_YET: &str =
+    "hooks, deploy keys, branch protections, teams, organization secrets, system hooks and OAuth2 \
+     applications are not yet ported";
+
+fn plan_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> ExitCode {
+    let (paced, forge, token) = match client(cli) {
+        Ok(c) => c,
         Err(e) => return fail(e),
     };
-    let admin = cidf::administer(
-        forge,
-        // a plan only looks: its transport refuses everything but GET and HEAD, whatever the code above asks for
-        Arc::new(cidf::http::ReadOnly(cidf::http::Paced::new(client, PACE))),
-        Some(token),
-    );
+    // a plan only looks: its transport refuses everything but GET and HEAD, whatever the code above asks for, and the
+    // planner it builds holds no editor
+    let admin = cidf::administer(forge, Arc::new(cidf::http::ReadOnly(paced)), Some(token));
     eprintln!(
-        "cidp: this plan covers the organizations and the repositories (settings, topics, CI, visibility, history); \
-         hooks, deploy keys, branch protections, teams, organization secrets, system hooks and OAuth2 applications \
-         are not yet ported"
+        "cidp: this plan covers the organizations and the repositories (settings, topics, CI, visibility, history); {NOT_YET}"
     );
     let options = plan::Options::new(&placement.contributed_paths(), cli.state_dir.clone());
     let mut planner = plan::Planner::new(declaration, &admin, report::Report::stdout(), options);
-    match planner.run() {
+    exit_of(planner.run())
+}
+
+/// Apply: the plan's changes for the organizations and the repositories, each read back. This is the one mode that holds
+/// an editor; the reads and the writes share one paced transport.
+fn apply_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> ExitCode {
+    let (paced, forge, token) = match client(cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let http: Arc<dyn cidf::http::Http> = Arc::new(paced);
+    let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
+    let editor = cidf::editor(forge, http, Some(token));
+    eprintln!(
+        "cidp: this apply covers the organizations and the repositories (description, create, settings, topics); {NOT_YET}"
+    );
+    let options = plan::Options::new(&placement.contributed_paths(), None);
+    let mut planner = plan::Planner::with_editor(
+        declaration,
+        &admin,
+        &editor,
+        report::Report::stdout(),
+        options,
+    );
+    exit_of(planner.run())
+}
+
+fn exit_of(result: plan::Result<(u32, Vec<plan::Drift>)>) -> ExitCode {
+    match result {
         Ok((_, drift)) if drift.is_empty() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(DRIFT_EXIT),
         Err(e) => fail(e),

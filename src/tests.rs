@@ -20,7 +20,7 @@ type Case = (Box<dyn Fn(&mut Value)>, &'static str);
 /// A named change to a declaration.
 type Named<'a> = (&'static str, Box<dyn Fn(&mut Value) + 'a>);
 
-fn declaration() -> Value {
+pub(crate) fn declaration() -> Value {
     json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
         "organizations": {"team": {"id": 7, "visibility": "public"}},
         "repositories": {
@@ -31,7 +31,7 @@ fn declaration() -> Value {
                 "deploy_keys": [{"title": "ci-render", "key": KEY, "read_only": false}]}}})
 }
 
-fn parse(value: &Value) -> Result<Declaration, String> {
+pub(crate) fn parse(value: &Value) -> Result<Declaration, String> {
     Declaration::parse(&value.to_string())
 }
 
@@ -580,7 +580,7 @@ fn the_committed_declaration_is_valid_and_agrees_with_the_placement() {
 // ------------------------------------------------------------------------------------------------------- plan
 
 #[derive(Clone, Default)]
-struct Buf(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Buf(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Buf {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -593,24 +593,24 @@ impl Write for Buf {
 }
 
 impl Buf {
-    fn lines(&self) -> Vec<Value> {
+    pub(crate) fn lines(&self) -> Vec<Value> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
 
-struct Plan {
-    result: Result<(u32, Vec<crate::plan::Drift>), Failure>,
-    out: Buf,
+pub(crate) struct Plan {
+    pub(crate) result: Result<(u32, Vec<crate::plan::Drift>), Failure>,
+    pub(crate) out: Buf,
 }
 
-fn forge() -> (Arc<FakeForgejo>, Admin) {
+pub(crate) fn forge() -> (Arc<FakeForgejo>, Admin) {
     let fake = Arc::new(FakeForgejo::new());
     fake.org("team", 7, "public");
     let admin = administer(
@@ -621,7 +621,7 @@ fn forge() -> (Arc<FakeForgejo>, Admin) {
     (fake, admin)
 }
 
-fn repo(fake: &FakeForgejo, name: &str, private: bool, extra: Value) {
+pub(crate) fn repo(fake: &FakeForgejo, name: &str, private: bool, extra: Value) {
     let mut v =
         json!({"full_name": name, "private": private, "has_wiki": true, "has_issues": true});
     for (k, x) in extra.as_object().unwrap() {
@@ -630,7 +630,7 @@ fn repo(fake: &FakeForgejo, name: &str, private: bool, extra: Value) {
     fake.repo(v);
 }
 
-fn run_with(decl: &Value, admin: &Admin, options: Options) -> Plan {
+pub(crate) fn run_with(decl: &Value, admin: &Admin, options: Options) -> Plan {
     let out = Buf::default();
     let d = parse(decl).unwrap();
     validate(&d, None).unwrap();
@@ -638,7 +638,7 @@ fn run_with(decl: &Value, admin: &Admin, options: Options) -> Plan {
     Plan { result, out }
 }
 
-fn run(decl: &Value, admin: &Admin) -> Plan {
+pub(crate) fn run(decl: &Value, admin: &Admin) -> Plan {
     run_with(decl, admin, Options::new(&[], None))
 }
 
@@ -676,7 +676,7 @@ fn identity_and_absence() {
     assert!(failure.0.contains("missing"), "{failure}");
 }
 
-fn create_declaration(create: bool, settings: Value) -> Value {
+pub(crate) fn create_declaration(create: bool, settings: Value) -> Value {
     let mut entry = json!({"visibility": "private", "settings": {"description": "new repo"}});
     for (k, v) in settings.as_object().unwrap() {
         entry["settings"][k] = v.clone();
@@ -745,7 +745,7 @@ fn a_redirect_refuses_creation_and_counts_as_drift() {
     assert!(fake.writes().is_empty());
 }
 
-fn visibility_forge() -> (Arc<FakeForgejo>, Admin) {
+pub(crate) fn visibility_forge() -> (Arc<FakeForgejo>, Admin) {
     let fake = Arc::new(FakeForgejo::new());
     fake.org("team", 7, "private"); // declared public
     fake.org("other", 9, "public"); // undeclared: private
@@ -940,15 +940,15 @@ fn ci_forge() -> (Arc<FakeForgejo>, Admin) {
     (fake, admin)
 }
 
-fn ci_declaration(repositories: Value) -> Value {
+pub(crate) fn ci_declaration(repositories: Value) -> Value {
     json!({"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": repositories})
 }
 
-fn contributed() -> Vec<String> {
+pub(crate) fn contributed() -> Vec<String> {
     vec!["Team/Contrib".to_owned()]
 }
 
-fn kinds(plan: &Plan, kind: &str) -> Vec<Value> {
+pub(crate) fn kinds(plan: &Plan, kind: &str) -> Vec<Value> {
     plan.out
         .lines()
         .into_iter()
@@ -956,7 +956,7 @@ fn kinds(plan: &Plan, kind: &str) -> Vec<Value> {
         .collect()
 }
 
-fn settings_lines(plan: &Plan) -> Vec<Value> {
+pub(crate) fn settings_lines(plan: &Plan) -> Vec<Value> {
     plan.out
         .lines()
         .into_iter()

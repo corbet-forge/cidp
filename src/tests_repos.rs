@@ -1,0 +1,479 @@
+//! Apply for organizations and repositories (`scripts/forge-state.test.py`: the creates, settings, topics, visibility,
+//! organization description and derived-CI groups) against `cidf::testing::FakeForgejo`, and the rule that a plan has no
+//! way to write.
+use crate::plan::{Failure, Options, Planner};
+use crate::report::Report;
+use crate::tests::*;
+use crate::validate::validate;
+use cidf::testing::{FakeForgejo, Logged};
+use cidf::{administer, editor, Admin, Editor, Forge, Kind};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const VISIBILITY_KEYS: [&str; 4] = ["private", "visibility", "internal", "is_private"];
+
+fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
+    let forge = || Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
+    (
+        administer(forge(), fake.clone(), None),
+        editor(forge(), fake.clone(), None),
+    )
+}
+
+fn apply_with(decl: &Value, admin: &Admin, editor: &Editor, options: Options) -> Plan {
+    let out = Buf::default();
+    let d = parse(decl).unwrap();
+    validate(&d, None).unwrap();
+    let result = Planner::with_editor(&d, admin, editor, Report::new(out.clone()), options).run();
+    Plan { result, out }
+}
+
+fn apply(decl: &Value, fake: &Arc<FakeForgejo>) -> Plan {
+    let (admin, editor) = pair(fake);
+    apply_with(decl, &admin, &editor, Options::new(&[], None))
+}
+
+/// No write of a run carries a visibility field, except the body that creates a repository.
+fn no_visibility_write(fake: &FakeForgejo) {
+    for w in fake.writes() {
+        let creating = w.method == cidf::http::Method::Post
+            && w.path.starts_with("/orgs/")
+            && w.path.ends_with("/repos");
+        let has = w
+            .body
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|o| VISIBILITY_KEYS.iter().any(|k| o.contains_key(*k)));
+        assert!(!has || creating, "{w:?}");
+    }
+}
+
+fn writes_to(fake: &FakeForgejo, prefix: &str) -> Vec<Logged> {
+    fake.writes()
+        .into_iter()
+        .filter(|w| w.path.starts_with(prefix))
+        .collect()
+}
+
+#[test]
+fn apply_creates_on_a_404_and_reconciles_the_rest_in_the_same_run() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    let decl = create_declaration(true, json!({"has_wiki": false}));
+    let plan = apply(&decl, &fake);
+    let (changes, drift) = plan.result.unwrap();
+    assert_eq!((changes, drift.len()), (2, 0));
+    let writes = fake.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(
+        (
+            writes[0].method,
+            writes[0].path.as_str(),
+            writes[0].body.clone()
+        ),
+        (
+            cidf::http::Method::Post,
+            "/orgs/team/repos",
+            Some(
+                json!({"name": "new", "private": true, "description": "new repo", "auto_init": false, "default_branch": "main"})
+            )
+        )
+    );
+    assert_eq!(
+        (
+            writes[1].method,
+            writes[1].path.as_str(),
+            writes[1].body.clone()
+        ),
+        (
+            cidf::http::Method::Patch,
+            "/repos/team/new",
+            Some(json!({"has_wiki": false}))
+        )
+    );
+    assert!(plan
+        .out
+        .lines()
+        .contains(&json!({"action": "create", "repository": "team/new", "applied": true})));
+    let made = fake.stored_repo("team/new").unwrap();
+    assert_eq!(
+        (&made["private"], &made["description"], &made["has_wiki"]),
+        (&json!(true), &json!("new repo"), &json!(false))
+    );
+    no_visibility_write(&fake);
+    // converged: a second run writes nothing
+    let before = fake.writes().len();
+    let again = apply(&decl, &fake);
+    assert_eq!(again.result.unwrap(), (0, vec![]));
+    assert_eq!(fake.writes().len(), before);
+}
+
+#[test]
+fn a_public_declaration_creates_a_public_repository() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    let mut decl = create_declaration(true, json!({}));
+    decl["repositories"]["team/new"]["visibility"] = json!("public");
+    apply(&decl, &fake).result.unwrap();
+    assert_eq!(fake.stored_repo("team/new").unwrap()["private"], false);
+    assert_eq!(fake.writes()[0].body.as_ref().unwrap()["private"], false);
+}
+
+#[test]
+fn apply_does_not_create_without_the_flag() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    let plan = apply(&create_declaration(false, json!({})), &fake);
+    assert!(plan
+        .out
+        .lines()
+        .contains(&json!({"repository": "team/new", "state": "absent"})));
+    assert_eq!(plan.result.unwrap().0, 0);
+    assert!(fake.writes().is_empty());
+    assert!(fake.stored_repo("team/new").is_none());
+}
+
+#[test]
+fn a_redirect_refuses_creation_in_apply_too() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    fake.moved("team/new", "/api/v1/repos/team/renamed");
+    let plan = apply(&create_declaration(true, json!({})), &fake);
+    let (changes, drift) = plan.result.unwrap();
+    assert_eq!((changes, drift.len()), (0, 1));
+    assert!(plan.out.lines().contains(&json!({"repository": "team/new", "state": "absent", "refused": "renamed to /api/v1/repos/team/renamed"})));
+    assert!(plan
+        .out
+        .lines()
+        .contains(&json!({"changes": 0, "drift": 1, "apply": true})));
+    assert!(fake.writes().is_empty());
+    assert!(fake.stored_repo("team/new").is_none());
+}
+
+#[test]
+fn visibility_drift_is_reported_and_no_write_touches_it() {
+    let (fake, _) = visibility_forge();
+    let (_, drift) = apply(&declaration(), &fake).result.unwrap();
+    assert_eq!(drift.len(), 5);
+    assert!(writes_to(&fake, "/orgs/").is_empty());
+    for name in ["team/public", "team/deploy", "team/new"] {
+        // a settings write may come (CI is derived); none of them carries a visibility field
+        assert!(writes_to(&fake, &format!("/repos/{name}")).iter().all(|w| w
+            .body
+            .as_ref()
+            .unwrap()
+            .get("private")
+            .is_none()));
+    }
+    no_visibility_write(&fake);
+    // live is untouched
+    assert_eq!(fake.stored_repo("team/public").unwrap()["private"], true);
+    assert_eq!(fake.stored_repo("team/new").unwrap()["private"], false);
+}
+
+#[test]
+fn topics_are_replaced_as_a_set_read_back_and_left_alone_when_equal() {
+    let mut d = declaration();
+    d["repositories"]["team/public"]["topics"] = json!(["rust", "library"]);
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(&fake, "team/public", false, json!({"topics": ["stale"]}));
+    repo(&fake, "team/deploy", true, json!({}));
+    let plan = apply(&d, &fake);
+    assert_eq!(
+        fake.stored_repo("team/public").unwrap()["topics"],
+        json!(["library", "rust"])
+    );
+    assert!(plan.out.lines().contains(&json!({"repository": "team/public", "change": "topics", "to": ["library", "rust"], "applied": true})));
+    let puts = writes_to(&fake, "/repos/team/public/topics");
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].body, Some(json!({"topics": ["library", "rust"]})));
+    let before = fake.writes().len();
+    assert_eq!(apply(&d, &fake).result.unwrap().0, 0);
+    assert_eq!(fake.writes().len(), before);
+}
+
+#[test]
+fn settings_are_patched_with_the_difference_only_and_read_back() {
+    let mut d = declaration();
+    d["repositories"]["team/public"]["settings"] =
+        json!({"has_wiki": false, "description": "d", "has_issues": true});
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(&fake, "team/public", false, json!({"description": "other"}));
+    repo(&fake, "team/deploy", true, json!({"has_actions": false}));
+    apply(&d, &fake).result.unwrap();
+    let patches = writes_to(&fake, "/repos/team/public");
+    // CI is derived: the repository has no default branch in this fake, so nothing but the declared difference
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        patches[0].body,
+        Some(json!({"has_wiki": false, "description": "d"}))
+    );
+    no_visibility_write(&fake);
+}
+
+#[test]
+fn a_forge_that_does_not_apply_a_write_fails_the_run_instead_of_pretending() {
+    let mut d = declaration();
+    d["repositories"]["team/public"]["settings"] = json!({"has_wiki": false});
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(&fake, "team/public", false, json!({}));
+    repo(&fake, "team/deploy", true, json!({}));
+    fake.ignoring("/repos/team/public");
+    let failure: Failure = apply(&d, &fake).result.unwrap_err();
+    assert!(
+        failure
+            .0
+            .contains("Repository settings did not converge: team/public"),
+        "{failure}"
+    );
+    // topics
+    let mut d = declaration();
+    d["repositories"]["team/public"]["topics"] = json!(["rust"]);
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(&fake, "team/public", false, json!({"topics": []}));
+    repo(&fake, "team/deploy", true, json!({}));
+    fake.ignoring("/repos/team/public/topics");
+    let failure = apply(&d, &fake).result.unwrap_err();
+    assert!(
+        failure.0.contains("Topics did not converge: team/public"),
+        "{failure}"
+    );
+    // the description of an organization
+    let mut d = declaration();
+    d["organizations"]["team"]["description"] = json!("new");
+    let (fake, _) = forge();
+    fake.ignoring("/orgs/team");
+    let failure = apply(&d, &fake).result.unwrap_err();
+    assert!(
+        failure
+            .0
+            .contains("Organization description did not converge: team"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn an_organization_description_is_patched_with_the_live_fields_then_nothing() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org_json(
+        json!({"id": 7, "name": "team", "visibility": "public", "full_name": "The Team",
+        "website": "https://team.example", "location": "Here", "description": "old"}),
+    );
+    fake.org_json(
+        json!({"id": 9, "name": "other", "visibility": "private", "description": "left alone"}),
+    );
+    let mut d = declaration();
+    d["organizations"]["team"]["description"] = json!("new");
+    d["organizations"]["other"] = json!({"id": 9, "visibility": "private"});
+    // planned: nothing written
+    let (admin, _) = pair(&fake);
+    let plan = run(&d, &admin);
+    assert!(plan.out.lines().contains(
+        &json!({"organization": "team", "change": "description", "to": "new", "applied": false})
+    ));
+    assert!(writes_to(&fake, "/orgs/").is_empty());
+    apply(&d, &fake).result.unwrap();
+    let writes = writes_to(&fake, "/orgs/");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        (
+            writes[0].method,
+            writes[0].path.as_str(),
+            writes[0].body.clone()
+        ),
+        (
+            cidf::http::Method::Patch,
+            "/orgs/team",
+            Some(
+                json!({"full_name": "The Team", "website": "https://team.example", "location": "Here", "description": "new"})
+            )
+        )
+    );
+    let (admin, _) = pair(&fake);
+    let team = admin.organization("team").unwrap().unwrap();
+    assert_eq!(
+        (
+            team.description.as_str(),
+            team.visibility.as_str(),
+            team.full_name.as_str()
+        ),
+        ("new", "public", "The Team")
+    );
+    assert_eq!(
+        admin.organization("other").unwrap().unwrap().description,
+        "left alone"
+    );
+    let again = apply(&d, &fake);
+    assert!(!again
+        .out
+        .lines()
+        .iter()
+        .any(|l| l["organization"] == "team"));
+    assert_eq!(writes_to(&fake, "/orgs/").len(), 1);
+}
+
+fn ci_apply_forge() -> Arc<FakeForgejo> {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    for (n, name) in [
+        "a", "b", "c", "contrib", "forked", "pulled", "old", "new", "empty",
+    ]
+    .iter()
+    .enumerate()
+    {
+        repo(
+            &fake,
+            &format!("team/{name}"),
+            true,
+            json!({
+            "has_actions": *name == "c", "default_branch": "main", "id": n + 1, "updated_at": "t1",
+            "fork": *name == "forked", "mirror": *name == "pulled", "archived": *name == "old", "empty": *name == "empty"}),
+        );
+    }
+    for name in ["a", "contrib", "forked", "pulled", "old", "new", "empty"] {
+        fake.file(&format!("team/{name}"), ".ci/ccid.toml");
+    }
+    fake.file("team/a", ".forgejo/workflows/ci.yml");
+    fake.file("team/old", ".forgejo/workflows/ci.yml");
+    fake.file("team/b", "Cargo.toml");
+    fake.file("team/c", "README.md");
+    fake
+}
+
+fn patches(fake: &FakeForgejo) -> std::collections::BTreeMap<String, Value> {
+    fake.writes()
+        .into_iter()
+        .filter(|w| w.method == cidf::http::Method::Patch)
+        .map(|w| (w.path, w.body.unwrap()))
+        .collect()
+}
+
+#[test]
+fn actions_are_switched_to_what_ccid_toml_says_without_any_declaration() {
+    let fake = ci_apply_forge();
+    let (admin, editor) = pair(&fake);
+    let plan = apply_with(
+        &ci_declaration(json!({})),
+        &admin,
+        &editor,
+        Options::new(&contributed(), None),
+    );
+    let (_, drift) = plan.result.unwrap();
+    let want = |pairs: &[(&str, bool)]| -> std::collections::BTreeMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(n, v)| (format!("/repos/team/{n}"), json!({"has_actions": v})))
+            .collect()
+    };
+    assert_eq!(
+        patches(&fake),
+        want(&[("a", true), ("c", false), ("new", true)])
+    );
+    let kinds: Vec<&str> = drift.iter().map(|d| d.kind.as_str()).collect();
+    assert_eq!(kinds, ["ci-missing", "ci-workflow-missing"]);
+    // converged: nothing more
+    let before = fake.writes().len();
+    let plan = apply_with(
+        &ci_declaration(json!({})),
+        &admin,
+        &editor,
+        Options::new(&contributed(), None),
+    );
+    assert_eq!(plan.result.unwrap().0, 0);
+    assert_eq!(fake.writes().len(), before);
+    no_visibility_write(&fake);
+}
+
+#[test]
+fn a_declared_flag_is_an_exception_that_wins_in_apply() {
+    let fake = ci_apply_forge();
+    let decl = ci_declaration(json!({
+        "team/c": {"visibility": "private", "settings": {"has_actions": true}},
+        "team/a": {"visibility": "private", "settings": {"has_actions": false}}}));
+    let (admin, editor) = pair(&fake);
+    apply_with(&decl, &admin, &editor, Options::new(&contributed(), None))
+        .result
+        .unwrap();
+    // a: declared off, forge off already; c: declared on, on already; new: derived on
+    let got = patches(&fake);
+    assert_eq!(got.keys().cloned().collect::<Vec<_>>(), ["/repos/team/new"]);
+}
+
+#[test]
+fn an_organization_without_ci_gets_actions_off_everywhere() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(
+        &fake,
+        "team/old",
+        true,
+        json!({"has_actions": true, "archived": true, "default_branch": "main", "id": 1}),
+    );
+    repo(
+        &fake,
+        "team/c",
+        true,
+        json!({"has_actions": true, "default_branch": "main", "id": 2}),
+    );
+    repo(
+        &fake,
+        "team/off",
+        true,
+        json!({"has_actions": false, "default_branch": "main", "id": 3}),
+    );
+    let mut decl = ci_declaration(json!({}));
+    decl["organizations"]["team"]["ci"] = json!(false);
+    apply(&decl, &fake).result.unwrap();
+    assert_eq!(
+        patches(&fake).keys().cloned().collect::<Vec<_>>(),
+        ["/repos/team/c", "/repos/team/old"]
+    );
+    assert!(fake.reads().iter().all(|p| !p.contains("/contents")));
+}
+
+/// A plan has no way to write: the planner holds no editor, its transport refuses writes, and over the same forge
+/// with the same declaration it reports what apply then does.
+#[test]
+fn a_plan_reports_what_apply_then_does_and_writes_nothing() {
+    let make = || {
+        let fake = ci_apply_forge();
+        fake.org_json(
+            json!({"id": 9, "name": "extra", "visibility": "public", "description": "x"}),
+        );
+        fake
+    };
+    let mut decl = ci_declaration(json!({
+        "team/b": {"visibility": "private", "settings": {"description": "other"}, "topics": ["x"]},
+        "team/zzz": {"visibility": "private", "create": true, "settings": {"description": "new"}}}));
+    decl["organizations"]["team"]["description"] = json!("The team");
+    decl["organizations"]["extra"] = json!({"id": 9, "visibility": "public", "description": "y"});
+    let planned = make();
+    let (admin, _) = pair(&planned);
+    let plan = run_with(&decl, &admin, Options::new(&contributed(), None));
+    plan.result.as_ref().unwrap();
+    assert!(planned.writes().is_empty());
+    let applied = make();
+    let (admin, editor) = pair(&applied);
+    let done = apply_with(&decl, &admin, &editor, Options::new(&contributed(), None));
+    done.result.as_ref().unwrap();
+    let strip = |lines: Vec<Value>| -> Vec<Value> {
+        lines
+            .into_iter()
+            .map(|mut l| {
+                if let Some(o) = l.as_object_mut() {
+                    o.remove("applied");
+                    o.remove("apply");
+                }
+                l
+            })
+            .collect()
+    };
+    assert_eq!(strip(plan.out.lines()), strip(done.out.lines()));
+    assert!(done.out.lines().iter().any(|l| l["applied"] == true));
+    assert!(!plan.out.lines().iter().any(|l| l["applied"] == true));
+    assert!(!applied.writes().is_empty());
+}

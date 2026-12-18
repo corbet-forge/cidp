@@ -7,7 +7,10 @@
 use crate::declaration::{Declaration, Visibility};
 use crate::obj;
 use crate::report::Report;
-use cidf::{Admin, Contents, EntryKind, PageRequest, Probe, RepoId, RepositoryView};
+use cidf::{
+    Admin, Contents, Editor, EntryKind, NewRepository, OrganizationEdit, PageRequest, Probe,
+    RepoId, RepositoryEdit, RepositoryView,
+};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -21,6 +24,13 @@ pub struct Failure(pub String);
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl Failure {
+    /// A write the forge answered and then did not show when read back.
+    fn not_converged(what: &str, name: &str) -> Self {
+        Failure(format!("{what} did not converge: {name}"))
     }
 }
 
@@ -99,16 +109,20 @@ impl Options {
     }
 }
 
+/// The plan of a declaration, or its application. A planner built with [`Planner::new`] holds no [`Editor`]: it has
+/// nothing to write with. One built with [`Planner::with_editor`] (apply mode, built on purpose) writes what the plan
+/// reports, each write read back.
 pub struct Planner<'a> {
     declaration: &'a Declaration,
     admin: &'a Admin,
+    editor: Option<&'a Editor>,
     report: Report,
     contributed: HashSet<String>,
     state_dir: Option<PathBuf>,
     now: Box<dyn Fn() -> f64 + Send>,
     budget: u32,
     probes: BTreeMap<String, Cached>,
-    /// Always false in a plan; the report lines carry it.
+    /// True exactly when an editor is held; the report lines carry it.
     apply: bool,
     pub changes: u32,
     pub drift: Vec<Drift>,
@@ -160,6 +174,7 @@ impl<'a> Planner<'a> {
         let mut planner = Self {
             declaration,
             admin,
+            editor: None,
             report,
             contributed: options
                 .contributed
@@ -175,6 +190,20 @@ impl<'a> Planner<'a> {
             drift: Vec::new(),
         };
         planner.probes = planner.load_probes();
+        planner
+    }
+
+    /// A planner that applies: every change is written through `editor` and read back.
+    pub fn with_editor(
+        declaration: &'a Declaration,
+        admin: &'a Admin,
+        editor: &'a Editor,
+        report: Report,
+        options: Options,
+    ) -> Self {
+        let mut planner = Self::new(declaration, admin, report, options);
+        planner.editor = Some(editor);
+        planner.apply = true;
         planner
     }
 
@@ -359,6 +388,9 @@ impl<'a> Planner<'a> {
         for (name, entry) in sorted_orgs {
             if let Some(description) = &entry.description {
                 if live_orgs[name].description != *description {
+                    if let Some(editor) = self.editor {
+                        self.edit_organization(editor, name, description)?;
+                    }
                     self.change(obj! {"organization" => name, "change" => "description", "to" => description});
                 }
             }
@@ -373,7 +405,27 @@ impl<'a> Planner<'a> {
                 continue;
             }
             match self.admin.probe_repository(&repo_id(name)?)? {
-                Probe::Absent => self.change(obj! {"action" => "create", "repository" => name}),
+                Probe::Absent => {
+                    if let Some(editor) = self.editor {
+                        let id = repo_id(name)?;
+                        let private = entry.visibility == Visibility::Private;
+                        let description = entry
+                            .setting("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        editor.create_repository(
+                            &id.owner,
+                            &NewRepository::new(id.name.as_str(), private, description),
+                        )?;
+                        let made = self.admin.repository_view(&id)?.ok_or_else(|| {
+                            Failure(format!(
+                                "the repository {name} is not there after its creation"
+                            ))
+                        })?;
+                        repos.insert(name.clone(), made);
+                    }
+                    self.change(obj! {"action" => "create", "repository" => name});
+                }
                 Probe::Moved(location) => {
                     self.absent_renamed(name, &location.unwrap_or_default());
                 }
@@ -484,7 +536,7 @@ impl<'a> Planner<'a> {
             if entry.is_none() {
                 let mut wanted = IndexMap::new();
                 wanted.insert("has_actions".to_owned(), Value::Bool(state.ccid));
-                self.settings(name, &wanted, &repos[name]);
+                self.settings(name, &wanted, &repos[name])?;
             }
         }
 
@@ -501,7 +553,7 @@ impl<'a> Planner<'a> {
                     .entry("has_actions".to_owned())
                     .or_insert(Value::Bool(state.ccid));
             }
-            self.settings(name, &wanted, live);
+            self.settings(name, &wanted, live)?;
             if let Some(topics) = &entry.topics {
                 self.topics(name, topics, live)?;
             }
@@ -512,18 +564,67 @@ impl<'a> Planner<'a> {
         Ok((self.changes, self.drift.clone()))
     }
 
-    fn settings(&mut self, name: &str, wanted: &IndexMap<String, Value>, live: &RepositoryView) {
+    /// The edit of the organization's description: its live fields are read and sent back (the forge sets them from the
+    /// request whether they are sent or not), and the result is read back.
+    fn edit_organization(&self, editor: &Editor, name: &str, description: &str) -> Result<()> {
+        let missing = || Failure(format!("Declared organization missing on Forgejo: {name}"));
+        let live = self.admin.organization(name)?.ok_or_else(missing)?;
+        editor.edit_organization(
+            name,
+            &OrganizationEdit {
+                full_name: live.full_name.clone(),
+                website: live.website.clone(),
+                location: live.location.clone(),
+                description: description.to_owned(),
+            },
+        )?;
+        let actual = self.admin.organization(name)?.ok_or_else(missing)?;
+        if actual.description != description
+            || actual.full_name != live.full_name
+            || actual.website != live.website
+            || actual.location != live.location
+        {
+            return Err(Failure::not_converged("Organization description", name));
+        }
+        Ok(())
+    }
+
+    fn settings(
+        &mut self,
+        name: &str,
+        wanted: &IndexMap<String, Value>,
+        live: &RepositoryView,
+    ) -> Result<()> {
         let diff: Map<String, Value> = wanted
             .iter()
             .filter(|(key, value)| live_setting(live, key).as_ref() != Some(*value))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if diff.is_empty() {
-            return;
+            return Ok(());
+        }
+        if let Some(editor) = self.editor {
+            let id = repo_id(name)?;
+            let mut edit = RepositoryEdit::default();
+            for (key, value) in &diff {
+                edit.set(key, value)?;
+            }
+            editor.edit_repository(&id, &edit)?;
+            let actual = self
+                .admin
+                .repository_view(&id)?
+                .ok_or_else(|| Failure::not_converged("Repository settings", name))?;
+            if diff
+                .iter()
+                .any(|(key, value)| live_setting(&actual, key).as_ref() != Some(value))
+            {
+                return Err(Failure::not_converged("Repository settings", name));
+            }
         }
         self.change(
             obj! {"repository" => name, "change" => "settings", "to" => Value::Object(diff)},
         );
+        Ok(())
     }
 
     /// The repository's COMPLETE topic set (Forgejo replaces it as a whole; order is not significant).
@@ -537,6 +638,15 @@ impl<'a> Planner<'a> {
         wanted.sort();
         if current == wanted {
             return Ok(());
+        }
+        if let Some(editor) = self.editor {
+            let id = repo_id(name)?;
+            editor.set_topics(&id, &wanted)?;
+            let mut actual = self.admin.topics(&id)?;
+            actual.sort();
+            if actual != wanted {
+                return Err(Failure::not_converged("Topics", name));
+            }
         }
         self.change(obj! {"repository" => name, "change" => "topics", "to" => wanted});
         Ok(())
