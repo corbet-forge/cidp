@@ -1,0 +1,38 @@
+[package]
+name = "cidp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+description = "Keeps a Forgejo in its declared state: validate, plan and apply the declaration of organizations, repositories, hooks, keys, protections, teams and secrets"
+repository = "https://git.corbet.ch/corbet-forge/cidp"
+readme = "README.md"
+keywords = ["forge", "forgejo", "declarative", "reconcile"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "cidp"
+path = "src/main.rs"
+
+[dependencies]
+# A path dependency while cidp is built next to its sibling; at release it becomes the git (or registry) dependency
+# on a published cidf revision (the way cfrg takes it), and `[patch]` is not needed.
+cidf = { path = "../cidf-cidp" }
+clap = { version = "4.5", features = ["derive", "env"] }
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+cidf = { path = "../cidf-cidp", features = ["testing"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

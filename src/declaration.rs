@@ -1,0 +1,255 @@
+//! The declaration (`configs/forge/forge-state.json`) and the placement (`configs/forge/placement.json`, key `native`)
+//! as typed data. Every closed object refuses a field it does not name (`deny_unknown_fields`): that is the refusal of
+//! an unknown field. The rest of the rules (patterns, counts, cross references) are in [`crate::validate`].
+//!
+//! The order of the file is kept (`IndexMap`, and the settings of a repository as an ordered map): the report lists a
+//! repository's settings in the order the declaration gives them.
+// The whole declaration is typed now; the fields no mode reads yet are read by the slices that port hooks, keys,
+// protections, teams, secrets and applications.
+#![allow(dead_code)]
+use indexmap::IndexMap;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Where the declaration and the placement are inside an infra checkout.
+pub const DECLARATION: &str = "configs/forge/forge-state.json";
+pub const PLACEMENT: &str = "configs/forge/placement.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    Private,
+    Public,
+}
+
+impl Visibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Visibility::Private => "private",
+            Visibility::Public => "public",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Declaration {
+    pub schema: i64,
+    /// Free text: what the declaration is for.
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub personal_namespaces: Vec<String>,
+    pub organizations: IndexMap<String, Org>,
+    pub repositories: IndexMap<String, Repo>,
+    #[serde(default)]
+    pub org_actions_secrets: Vec<OrgSecret>,
+    #[serde(default)]
+    pub system_hooks: Vec<Hook>,
+    #[serde(default)]
+    pub oauth2_applications: Vec<OAuthApp>,
+}
+
+impl Repo {
+    /// The commits no push to this repository may contain.
+    pub fn forbidden(&self) -> &[String] {
+        self.forbidden_commits.as_deref().unwrap_or_default()
+    }
+
+    /// The declared setting `key`, if any.
+    pub fn setting(&self, key: &str) -> Option<&Value> {
+        self.settings.as_ref().and_then(|s| s.get(key))
+    }
+}
+
+impl Declaration {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("The declaration cannot be read: {e}"))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Org {
+    pub id: i64,
+    pub visibility: Visibility,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Only `false` is valid: the organization runs no CI (the archive).
+    #[serde(default)]
+    pub ci: Option<bool>,
+    #[serde(default)]
+    pub teams: Option<IndexMap<String, Team>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Team {
+    pub permission: String,
+    pub repositories: Vec<String>,
+    /// Absent: the members are left alone.
+    #[serde(default)]
+    pub members: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repo {
+    pub visibility: Visibility,
+    /// Only `true` is valid (organizations only).
+    #[serde(default)]
+    pub create: Option<bool>,
+    #[serde(default)]
+    pub forbidden_commits: Option<Vec<String>>,
+    /// In the order of the file; the allowed keys and their types are checked by `validate`.
+    #[serde(default)]
+    pub settings: Option<IndexMap<String, Value>>,
+    #[serde(default)]
+    pub topics: Option<Vec<String>>,
+    #[serde(default)]
+    pub hooks: Option<Vec<Hook>>,
+    #[serde(default)]
+    pub deploy_keys: Option<Vec<DeployKey>>,
+    #[serde(default)]
+    pub branch_protections: Option<Vec<Protection>>,
+}
+
+/// A repository hook, or a system hook (which also carries a `brain:` secret).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub branch_filter: Option<String>,
+    #[serde(default)]
+    pub active: Option<bool>,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployKey {
+    pub title: String,
+    pub key: String,
+    pub read_only: bool,
+}
+
+/// A branch protection (Forgejo's names). The first three are always stated; the others are compared when given.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Protection {
+    pub rule_name: String,
+    pub enable_push: bool,
+    pub apply_to_admins: bool,
+    #[serde(default)]
+    pub enable_push_whitelist: Option<bool>,
+    #[serde(default)]
+    pub push_whitelist_deploy_keys: Option<bool>,
+    #[serde(default)]
+    pub push_whitelist_usernames: Option<Vec<String>>,
+    #[serde(default)]
+    pub push_whitelist_teams: Option<Vec<String>>,
+    #[serde(default)]
+    pub enable_merge_whitelist: Option<bool>,
+    #[serde(default)]
+    pub merge_whitelist_usernames: Option<Vec<String>>,
+    #[serde(default)]
+    pub merge_whitelist_teams: Option<Vec<String>>,
+    #[serde(default)]
+    pub enable_status_check: Option<bool>,
+    #[serde(default)]
+    pub status_check_contexts: Option<Vec<String>>,
+    #[serde(default)]
+    pub protected_file_patterns: Option<String>,
+}
+
+/// An organization-level Actions secret.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgSecret {
+    pub name: String,
+    pub secret: String,
+    #[serde(default)]
+    pub field: Option<String>,
+    pub organizations: Targets,
+}
+
+/// `"all"` (every declared organization) or a list of them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Targets {
+    Word(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthApp {
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+    pub confidential_client: bool,
+}
+
+/// The part of the placement this program reads.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Placement {
+    pub repositories: Vec<Placed>,
+    #[serde(default)]
+    pub contributed: Vec<Contributed>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Placed {
+    pub path: String,
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Contributed {
+    #[serde(default)]
+    pub forks: Vec<String>,
+}
+
+impl Placement {
+    /// A placement file as given with `--placement`: the native view itself.
+    pub fn parse_native(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("The placement cannot be read: {e}"))
+    }
+
+    /// The repository's `configs/forge/placement.json`: the native view is under the key `native`.
+    pub fn parse_file(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct File {
+            native: Placement,
+        }
+        serde_json::from_str::<File>(text)
+            .map(|f| f.native)
+            .map_err(|e| format!("The placement cannot be read: {e}"))
+    }
+
+    /// The contributed projects' repositories on this forge (`contributed[].forks`, either spelling of the forge host),
+    /// sorted and without repeats.
+    pub fn contributed_paths(&self) -> Vec<String> {
+        let hosts = ["https://forge.corbet.ch/", "https://git.corbet.ch/"];
+        let mut paths: Vec<String> = self
+            .contributed
+            .iter()
+            .flat_map(|project| &project.forks)
+            .flat_map(|fork| {
+                hosts
+                    .iter()
+                    .filter_map(move |host| fork.strip_prefix(host).map(str::to_owned))
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+}
