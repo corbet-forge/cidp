@@ -16,7 +16,12 @@ fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
     let forge = || Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
     (
         administer(forge(), fake.clone(), None),
-        editor(forge(), fake.clone(), None),
+        // the apply transport of the program: every write goes through the visibility guard
+        editor(
+            forge(),
+            Arc::new(crate::guard::NoVisibilityWrite(fake.clone())),
+            None,
+        ),
     )
 }
 
@@ -476,4 +481,111 @@ fn a_plan_reports_what_apply_then_does_and_writes_nothing() {
     assert!(done.out.lines().iter().any(|l| l["applied"] == true));
     assert!(!plan.out.lines().iter().any(|l| l["applied"] == true));
     assert!(!applied.writes().is_empty());
+}
+
+/// Fails the nth write (1-based) with a transport error and passes everything else.
+struct Flaky {
+    inner: Arc<FakeForgejo>,
+    writes: std::sync::atomic::AtomicUsize,
+    fail_at: std::sync::atomic::AtomicUsize,
+}
+
+impl cidf::http::Http for Flaky {
+    fn send(&self, r: &cidf::http::Request) -> cidf::Result<cidf::http::Response> {
+        use std::sync::atomic::Ordering;
+        if !matches!(r.method, cidf::http::Method::Get | cidf::http::Method::Head) {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.fail_at.load(Ordering::SeqCst) {
+                return Err(cidf::Error::Transport {
+                    kind: cidf::TransportKind::Other,
+                    detail: "cut".into(),
+                });
+            }
+        }
+        self.inner.send(r)
+    }
+}
+
+/// A run cut in the middle is finished by the next one, which repeats nothing; the one after it writes nothing. Nothing
+/// is rolled back and nothing is created twice.
+#[test]
+fn a_run_cut_after_two_writes_is_finished_by_the_next_without_repeating() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(&fake, "team/public", false, json!({"topics": []}));
+    repo(&fake, "team/deploy", true, json!({}));
+    let mut d = declaration();
+    d["organizations"]["team"]["description"] = json!("The team");
+    d["repositories"]["team/public"]["settings"] = json!({"has_wiki": false, "description": "d"});
+    d["repositories"]["team/public"]["topics"] = json!(["rust"]);
+    d["repositories"]["team/deploy"]["settings"] = json!({"has_wiki": false});
+    d["repositories"]["team/new"] =
+        json!({"visibility": "private", "create": true, "settings": {"description": "n"}});
+    let flaky = Arc::new(Flaky {
+        inner: fake.clone(),
+        writes: AtomicUsize::new(0),
+        fail_at: AtomicUsize::new(3),
+    });
+    let run = |flaky: &Arc<Flaky>| {
+        let forge = || Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
+        let http: Arc<dyn cidf::http::Http> = flaky.clone();
+        let (admin, ed) = (
+            administer(forge(), http.clone(), None),
+            editor(forge(), http, None),
+        );
+        apply_with(&d, &admin, &ed, Options::new(&[], None))
+    };
+    let names = |from: usize| -> Vec<String> {
+        fake.writes()[from..]
+            .iter()
+            .map(|w| format!("{:?} {}", w.method, w.path))
+            .collect()
+    };
+    // run 1: the organization, the creation, then the third write is cut
+    assert!(run(&flaky).result.is_err());
+    assert_eq!(names(0), ["Patch /orgs/team", "Post /orgs/team/repos"]);
+    // run 2: what is left, once each
+    flaky.fail_at.store(0, Ordering::SeqCst);
+    run(&flaky).result.unwrap();
+    assert_eq!(
+        names(2),
+        [
+            "Patch /repos/team/deploy",
+            "Patch /repos/team/public",
+            "Put /repos/team/public/topics"
+        ]
+    );
+    // run 3: converged
+    let n = fake.writes().len();
+    assert_eq!(run(&flaky).result.unwrap().0, 0);
+    assert_eq!(fake.writes().len(), n);
+    assert_eq!(
+        fake.writes()
+            .iter()
+            .filter(|w| w.path == "/orgs/team/repos")
+            .count(),
+        1
+    );
+}
+
+/// A declaration that states a visibility other than the live one is drift, and no apply write touches it.
+#[test]
+fn a_declared_public_for_a_live_private_is_never_written() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(&fake, "team/public", true, json!({}));
+    repo(&fake, "team/deploy", false, json!({}));
+    let mut d = declaration();
+    d["repositories"]["team/public"]["settings"] = json!({"has_wiki": false});
+    let (_, drift) = apply(&d, &fake).result.unwrap();
+    assert_eq!(drift.len(), 2);
+    assert!(!fake.writes().is_empty());
+    no_visibility_write(&fake);
+    for w in fake.writes() {
+        let s = w.body.map(|b| b.to_string()).unwrap_or_default();
+        assert!(!s.contains("private") && !s.contains("visibility"), "{s}");
+    }
+    assert_eq!(fake.stored_repo("team/public").unwrap()["private"], true);
+    assert_eq!(fake.stored_repo("team/deploy").unwrap()["private"], false);
 }

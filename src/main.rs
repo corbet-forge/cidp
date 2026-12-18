@@ -8,6 +8,7 @@
 //!
 //! Exit status: 0 done; 1 the run failed; 2 a usage error or a mode not yet ported; 3 drift.
 mod declaration;
+mod guard;
 mod plan;
 mod report;
 mod secrets;
@@ -211,7 +212,8 @@ fn apply_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> Ex
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    let http: Arc<dyn cidf::http::Http> = Arc::new(paced);
+    // the second guard under the typed bodies: no write but a repository's creation may carry a visibility field
+    let http: Arc<dyn cidf::http::Http> = Arc::new(guard::NoVisibilityWrite(paced));
     let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
     let editor = cidf::editor(forge, http, Some(token));
     eprintln!(

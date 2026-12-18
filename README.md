@@ -31,7 +31,9 @@ Exit status: 0 done, 1 the run failed, 2 usage error or a mode not yet ported, 3
 
 `apply` writes to the live forge. `plan` sends GET requests only, one every 0.5 s, never follows a redirect, and takes the token as one value: from
 `api_token` of `<secrets>/forgejo.yml` through sops, or from the file `<token-dir>/forgejo`. Nothing secret is printed.
-Visibility is compared and reported, never written: the transport types of the write side have no such field.
+Visibility is compared and reported, never written: the typed bodies of the write side have no such field, and under them
+the apply transport refuses any write other than a repository's creation whose JSON body carries `private`, `visibility`,
+`internal` or `is_private`.
 
 ## Build
 
