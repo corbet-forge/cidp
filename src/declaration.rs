@@ -8,8 +8,14 @@
 // protections, teams, secrets and applications.
 #![allow(dead_code)]
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+/// An optional field may be absent, but one that is written must hold a value of its type: an explicit `null` is
+/// refused, as the script this program replaces refuses it (a plain `Option` would read it as absent).
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
 /// Where the declaration and the placement are inside an infra checkout.
 pub const DECLARATION: &str = "configs/forge/forge-state.json";
@@ -36,7 +42,7 @@ impl Visibility {
 pub struct Declaration {
     pub schema: i64,
     /// Free text: what the declaration is for.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub rule: Option<String>,
     #[serde(default)]
     pub personal_namespaces: Vec<String>,
@@ -73,12 +79,12 @@ impl Declaration {
 pub struct Org {
     pub id: i64,
     pub visibility: Visibility,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub description: Option<String>,
     /// Only `false` is valid: the organization runs no CI (the archive).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub ci: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub teams: Option<IndexMap<String, Team>>,
 }
 
@@ -88,9 +94,9 @@ pub struct Team {
     pub permission: String,
     pub repositories: Vec<String>,
     /// Absent: the members are left alone.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub members: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub description: Option<String>,
 }
 
@@ -99,20 +105,20 @@ pub struct Team {
 pub struct Repo {
     pub visibility: Visibility,
     /// Only `true` is valid (organizations only).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub create: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub forbidden_commits: Option<Vec<String>>,
     /// In the order of the file; the allowed keys and their types are checked by `validate`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub settings: Option<IndexMap<String, Value>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub topics: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub hooks: Option<Vec<Hook>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub deploy_keys: Option<Vec<DeployKey>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub branch_protections: Option<Vec<Protection>>,
 }
 
@@ -123,12 +129,12 @@ pub struct Hook {
     #[serde(rename = "type")]
     pub kind: String,
     pub url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub content_type: Option<String>,
     pub events: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub branch_filter: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub active: Option<bool>,
     pub secret: String,
 }
@@ -148,25 +154,25 @@ pub struct Protection {
     pub rule_name: String,
     pub enable_push: bool,
     pub apply_to_admins: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub enable_push_whitelist: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub push_whitelist_deploy_keys: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub push_whitelist_usernames: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub push_whitelist_teams: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub enable_merge_whitelist: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub merge_whitelist_usernames: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub merge_whitelist_teams: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub enable_status_check: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub status_check_contexts: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub protected_file_patterns: Option<String>,
 }
 
@@ -176,7 +182,7 @@ pub struct Protection {
 pub struct OrgSecret {
     pub name: String,
     pub secret: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub field: Option<String>,
     pub organizations: Targets,
 }

@@ -17,6 +17,8 @@ const KEY: &str =
 
 /// A change to a declaration, and the word the refusal of it must carry.
 type Case = (Box<dyn Fn(&mut Value)>, &'static str);
+/// A named change to a declaration.
+type Named<'a> = (&'static str, Box<dyn Fn(&mut Value) + 'a>);
 
 fn declaration() -> Value {
     json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
@@ -159,14 +161,10 @@ fn creation_flags_and_owners() {
             "repositories": {"team/new": {"visibility": "private", "create": create, "settings": {"description": "new repo"}}}})
     };
     valid(&decl(json!(true)));
-    for bad in [json!(false), json!("yes"), json!(1), Value::Null] {
-        // the types refuse a string and a number; `false` and an explicit null are refused by the rule
-        let d = decl(bad.clone());
-        if bad.is_null() {
-            valid(&d); // null is the same as absent for the parser; the Python script refuses `None`: see the open points
-        } else {
-            refused(&d, "");
-        }
+    // `false` is refused by the rule; a string, a number and an explicit null by the type
+    refused(&decl(json!(false)), "Invalid create flag");
+    for bad in [json!("yes"), json!(1), Value::Null] {
+        refused(&decl(bad), "invalid type");
     }
     let mut d = decl(json!(true));
     d["repositories"]["julian-corbet/new"] =
@@ -175,6 +173,130 @@ fn creation_flags_and_owners() {
     let mut d = decl(json!(true));
     d["organizations"].as_object_mut().unwrap().remove("team");
     refused(&d, "undeclared owner");
+}
+
+/// An optional field that is written must hold a value: `null` is refused wherever the declaration has an optional
+/// field, as the script this program replaces refuses it (the typed parser must not read it as absent).
+#[test]
+fn an_explicit_null_is_refused_in_every_optional_field() {
+    let hook = || json!({"type": "forgejo", "url": HOOK_URL, "events": ["push"], "secret": "secrets/example-webhook.enc"});
+    let main = || json!({"rule_name": "main", "enable_push": true, "apply_to_admins": true});
+    let mut cases: Vec<Named<'_>> = Vec::new();
+    macro_rules! case {
+        ($name:literal, |$d:ident| $e:expr) => {
+            cases.push(($name, Box::new(|$d: &mut Value| $e)));
+        };
+    }
+    case!("rule", |d| d["rule"] = Value::Null);
+    case!("org description", |d| d["organizations"]["team"]
+        ["description"] = Value::Null);
+    case!("org ci", |d| d["organizations"]["team"]["ci"] = Value::Null);
+    case!("org teams", |d| d["organizations"]["team"]["teams"] =
+        Value::Null);
+    case!(
+        "team members",
+        |d| d["organizations"]["team"]["teams"] =
+            json!({"yard": {"permission": "write", "repositories": ["deploy"], "members": null}})
+    );
+    case!("team description", |d| d["organizations"]["team"]
+        ["teams"] = json!({"yard": {"permission": "write", "repositories": ["deploy"], "description": null}}));
+    case!("repo create", |d| d["repositories"]["team/public"]
+        ["create"] = Value::Null);
+    case!("repo forbidden_commits", |d| d["repositories"]
+        ["team/public"]["forbidden_commits"] =
+        Value::Null);
+    case!("repo settings", |d| d["repositories"]["team/public"]
+        ["settings"] = Value::Null);
+    case!("repo topics", |d| d["repositories"]["team/public"]
+        ["topics"] = Value::Null);
+    case!("repo hooks", |d| d["repositories"]["team/deploy"]
+        ["hooks"] = Value::Null);
+    case!("repo deploy_keys", |d| d["repositories"]["team/deploy"]
+        ["deploy_keys"] = Value::Null);
+    case!("repo branch_protections", |d| d["repositories"]
+        ["team/deploy"]["branch_protections"] =
+        Value::Null);
+    case!("hook content_type", |d| {
+        let mut h = hook();
+        h["content_type"] = Value::Null;
+        d["repositories"]["team/deploy"]["hooks"] = json!([h]);
+    });
+    case!("hook branch_filter", |d| {
+        let mut h = hook();
+        h["branch_filter"] = Value::Null;
+        d["repositories"]["team/deploy"]["hooks"] = json!([h]);
+    });
+    case!("hook active", |d| {
+        let mut h = hook();
+        h["active"] = Value::Null;
+        d["repositories"]["team/deploy"]["hooks"] = json!([h]);
+    });
+    case!("system hook content_type", |d| {
+        let mut h = hook();
+        h["type"] = json!("forgejo");
+        h["secret"] = json!("brain:a.yml:b");
+        h["content_type"] = Value::Null;
+        d["system_hooks"] = json!([h]);
+    });
+    for field in [
+        "enable_push_whitelist",
+        "push_whitelist_deploy_keys",
+        "push_whitelist_usernames",
+        "push_whitelist_teams",
+        "enable_merge_whitelist",
+        "merge_whitelist_usernames",
+        "merge_whitelist_teams",
+        "enable_status_check",
+        "status_check_contexts",
+        "protected_file_patterns",
+    ] {
+        cases.push((
+            field,
+            Box::new(move |d: &mut Value| {
+                let mut rule = main();
+                rule[field] = Value::Null;
+                d["repositories"]["team/deploy"]["branch_protections"] = json!([rule]);
+            }),
+        ));
+    }
+    case!("org secret field", |d| d["org_actions_secrets"] = json!([
+        {"name": "A_B", "secret": "secrets/x.enc", "field": null, "organizations": "all"}]));
+    for (name, mutate) in cases {
+        let mut d = declaration();
+        mutate(&mut d);
+        let message = parse(&d).and_then(|d| validate(&d, None)).unwrap_err();
+        assert!(message.contains("null"), "{name}: `{message}`");
+    }
+}
+
+/// A plan reads only: over a transport that refuses every write, it gives the very same lines and result as over the
+/// bare fake (nothing it does is a write), and the write guard itself holds.
+#[test]
+fn a_plan_over_a_read_only_transport_is_the_same_plan() {
+    use cidf::http::ReadOnly;
+    let run_over = |wrap: bool| {
+        let (fake, bare) = ci_forge();
+        let admin = if wrap {
+            administer(
+                Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+                Arc::new(ReadOnly(fake.clone())),
+                None,
+            )
+        } else {
+            bare
+        };
+        let mut decl = ci_declaration(json!({
+            "team/b": {"visibility": "public", "settings": {"description": "other"}, "topics": ["x"],
+                       "forbidden_commits": ["a".repeat(40)]},
+            "team/zzz": {"visibility": "private", "create": true, "settings": {"description": "new"}}}));
+        decl["organizations"]["team"]["description"] = json!("The team");
+        let plan = run_with(&decl, &admin, Options::new(&contributed(), None));
+        assert!(fake.writes().is_empty());
+        (plan.out.text(), plan.result.unwrap())
+    };
+    let (read_only, bare) = (run_over(true), run_over(false));
+    assert_eq!(read_only, bare);
+    assert!(read_only.0.lines().count() > 5, "{}", read_only.0);
 }
 
 #[test]
@@ -189,12 +311,12 @@ fn topics_are_validated() {
         json!(["Rust"]),
         json!(["a b"]),
         json!(["x", "x"]),
-        json!("rust"),
         json!(["a".repeat(36)]),
+        json!((0..21).map(|n| format!("t{n}")).collect::<Vec<_>>()),
     ] {
-        refused(&with(bad), "");
+        refused(&with(bad), "Invalid topics");
     }
-    refused(&with(json!(["Rust"])), "Invalid topics");
+    refused(&with(json!("rust")), "invalid type");
 }
 
 #[test]
@@ -212,17 +334,19 @@ fn branch_protection_rules() {
     extra["extra"] = json!(1);
     let mut spaced = main.clone();
     spaced["rule_name"] = json!("a b");
-    for bad in [
-        json!([{"rule_name": "main", "enable_push": true}]),
-        json!([bad_type]),
-        json!([extra]),
-        json!([main.clone(), main.clone()]),
-        json!([spaced]),
-        json!({"main": true}),
+    for (bad, word) in [
+        (
+            json!([{"rule_name": "main", "enable_push": true}]),
+            "missing field",
+        ),
+        (json!([bad_type]), "invalid type"),
+        (json!([extra]), "unknown field"),
+        (json!([main.clone(), main.clone()]), "declared twice"),
+        (json!([spaced]), "Invalid branch protection"),
+        (json!({"main": true}), "invalid type"),
     ] {
-        refused(&with(bad), "");
+        refused(&with(bad), word);
     }
-    refused(&with(json!([main.clone(), main])), "declared twice");
 }
 
 #[test]
@@ -277,13 +401,16 @@ fn oauth_application_rules() {
         d
     };
     valid(&with(json!({})));
-    for bad in [
-        json!({"redirect_uris": []}),
-        json!({"redirect_uris": ["ftp://x"]}),
-        json!({"confidential_client": "no"}),
-        json!({"name": "a/b"}),
+    for (bad, word) in [
+        (json!({"redirect_uris": []}), "Invalid OAuth2 application"),
+        (
+            json!({"redirect_uris": ["ftp://x"]}),
+            "Invalid OAuth2 application",
+        ),
+        (json!({"confidential_client": "no"}), "invalid type"),
+        (json!({"name": "a/b"}), "Invalid OAuth2 application"),
     ] {
-        refused(&with(bad), "");
+        refused(&with(bad), word);
     }
     let mut d = declaration();
     d["oauth2_applications"] = json!([app.clone(), app]);

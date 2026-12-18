@@ -29,8 +29,8 @@ Visibility is compared and reported, never written: the transport types of the w
 
 ## Build
 
-`cidf` is a path dependency on its sibling checkout (`../cidf-cidp`) while the two are built together; at release it
-becomes a git (or registry) dependency on a published cidf revision.
+`cidf` is a git dependency on a published revision (`Cargo.toml`); to build against a local cidf checkout, add a
+`[patch."https://git.corbet.ch/corbet-forge/cidf"]` table in a config file that is not committed.
 
 ```text
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test

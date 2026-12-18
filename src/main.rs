@@ -165,7 +165,8 @@ fn plan_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> Exi
     };
     let admin = cidf::administer(
         forge,
-        Arc::new(cidf::http::Paced::new(client, PACE)),
+        // a plan only looks: its transport refuses everything but GET and HEAD, whatever the code above asks for
+        Arc::new(cidf::http::ReadOnly(cidf::http::Paced::new(client, PACE))),
         Some(token),
     );
     eprintln!(

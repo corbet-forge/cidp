@@ -15,9 +15,8 @@ name = "cidp"
 path = "src/main.rs"
 
 [dependencies]
-# A path dependency while cidp is built next to its sibling; at release it becomes the git (or registry) dependency
-# on a published cidf revision (the way cfrg takes it), and `[patch]` is not needed.
-cidf = { path = "../cidf-cidp" }
+# cidf at a published revision, the way cfrg takes it (a registry release replaces the rev later).
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "24958a51e7b4cbf17e21327f19bc721af5a89d37" }
 clap = { version = "4.5", features = ["derive", "env"] }
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
@@ -25,7 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
-cidf = { path = "../cidf-cidp", features = ["testing"] }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "24958a51e7b4cbf17e21327f19bc721af5a89d37", features = ["testing"] }
 tempfile = "3"
 
 [lints.rust]
