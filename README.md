@@ -17,17 +17,19 @@ against the live forge. What is not in the table does not exist yet: those modes
 | `validate` | every rule of the declaration (types, patterns, references, the placement's agreement) |
 | `forbidden-list` | the forge guard's list, byte-equal to the script's |
 | `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics. Not yet: hooks, deploy keys, branch protections, teams, organization secrets, system hooks, OAuth2 applications |
-| `apply`, `check`, `--only`, the verdict in `--state-dir` | not yet |
+| `apply` | organizations and repositories: the organization description, create, settings, topics; each write is read back and a write the forge does not show is an error. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. Not yet: the same for hooks, keys, protections, teams, secrets, system hooks and applications |
+| `check`, `--only`, the verdict of `apply --state-dir`, `--rotate-hook-secrets` | not yet |
 
 ```text
 cidp validate                      # in an infra checkout: configs/forge/forge-state.json and placement.json
 cidp forbidden-list
 cidp plan --secrets ~/agents/knowledge/secrets [--state-dir DIR]
+cidp apply --secrets ~/agents/knowledge/secrets
 ```
 
 Exit status: 0 done, 1 the run failed, 2 usage error or a mode not yet ported, 3 drift (`plan`).
 
-`plan` sends GET requests only, one every 0.5 s, never follows a redirect, and takes the token as one value: from
+`apply` writes to the live forge. `plan` sends GET requests only, one every 0.5 s, never follows a redirect, and takes the token as one value: from
 `api_token` of `<secrets>/forgejo.yml` through sops, or from the file `<token-dir>/forgejo`. Nothing secret is printed.
 Visibility is compared and reported, never written: the transport types of the write side have no such field.
 
