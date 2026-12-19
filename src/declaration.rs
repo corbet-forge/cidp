@@ -171,32 +171,79 @@ pub struct DeployKey {
 }
 
 /// A branch protection (Forgejo's names). The first three are always stated; the others are compared when given.
+/// `order` holds the declared field names in the order the declaration gives them, which the report lines follow (as the
+/// script's, which goes through the declared dictionary).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "serde_json::Map<String, serde_json::Value>")]
 pub struct Protection {
     pub rule_name: String,
     pub enable_push: bool,
     pub apply_to_admins: bool,
-    #[serde(default, deserialize_with = "present")]
     pub enable_push_whitelist: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
     pub push_whitelist_deploy_keys: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
     pub push_whitelist_usernames: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
     pub push_whitelist_teams: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
     pub enable_merge_whitelist: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
     pub merge_whitelist_usernames: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
     pub merge_whitelist_teams: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
     pub enable_status_check: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
     pub status_check_contexts: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
     pub protected_file_patterns: Option<String>,
+    pub order: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectionFields {
+    rule_name: String,
+    enable_push: bool,
+    apply_to_admins: bool,
+    #[serde(default, deserialize_with = "present")]
+    enable_push_whitelist: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    push_whitelist_deploy_keys: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    push_whitelist_usernames: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    push_whitelist_teams: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    enable_merge_whitelist: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    merge_whitelist_usernames: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    merge_whitelist_teams: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    enable_status_check: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    status_check_contexts: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    protected_file_patterns: Option<String>,
+}
+
+impl TryFrom<serde_json::Map<String, serde_json::Value>> for Protection {
+    type Error = String;
+
+    fn try_from(map: serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
+        let order = map.keys().cloned().collect();
+        let f: ProtectionFields =
+            serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
+        Ok(Protection {
+            rule_name: f.rule_name,
+            enable_push: f.enable_push,
+            apply_to_admins: f.apply_to_admins,
+            enable_push_whitelist: f.enable_push_whitelist,
+            push_whitelist_deploy_keys: f.push_whitelist_deploy_keys,
+            push_whitelist_usernames: f.push_whitelist_usernames,
+            push_whitelist_teams: f.push_whitelist_teams,
+            enable_merge_whitelist: f.enable_merge_whitelist,
+            merge_whitelist_usernames: f.merge_whitelist_usernames,
+            merge_whitelist_teams: f.merge_whitelist_teams,
+            enable_status_check: f.enable_status_check,
+            status_check_contexts: f.status_check_contexts,
+            protected_file_patterns: f.protected_file_patterns,
+            order,
+        })
+    }
 }
 
 /// An organization-level Actions secret.

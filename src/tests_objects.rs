@@ -388,6 +388,28 @@ mod branch_protections {
         assert_eq!(names, ["main"]);
     }
 
+    /// The report names the declared fields in the declaration's order (the script goes through the declared dictionary).
+    #[test]
+    fn a_protection_is_reported_in_the_declared_field_order() {
+        let fake = fake();
+        let rule: Value = serde_json::from_str(
+            r#"{"rule_name": "main", "enable_push": true, "apply_to_admins": false,
+                "enable_push_whitelist": true, "push_whitelist_usernames": ["a"], "push_whitelist_deploy_keys": false}"#,
+        )
+        .unwrap();
+        let plan = apply_options(&decl(json!([rule])), &fake, options());
+        plan.result.unwrap();
+        let text = plan.out.text();
+        let line = text
+            .lines()
+            .find(|l| l.contains("branch-protection-create"))
+            .unwrap();
+        assert!(
+            line.contains(r#""to": {"enable_push": true, "apply_to_admins": false, "enable_push_whitelist": true, "push_whitelist_usernames": ["a"], "push_whitelist_deploy_keys": false}"#),
+            "{line}"
+        );
+    }
+
     /// `test_the_push_whitelist_is_compared_and_restored`.
     #[test]
     fn the_push_whitelist_is_compared_and_restored() {

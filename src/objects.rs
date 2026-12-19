@@ -19,24 +19,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-/// The protection fields a declaration may state (`PROTECTION_ALL` of the script): the three required ones and the
-/// optional ones, in the declaration struct's order.
-const PROTECTION_FIELDS: [&str; 13] = [
-    "rule_name",
-    "enable_push",
-    "apply_to_admins",
-    "enable_push_whitelist",
-    "push_whitelist_deploy_keys",
-    "push_whitelist_usernames",
-    "push_whitelist_teams",
-    "enable_merge_whitelist",
-    "merge_whitelist_usernames",
-    "merge_whitelist_teams",
-    "enable_status_check",
-    "status_check_contexts",
-    "protected_file_patterns",
-];
-
 /// The optional protection fields (`PROTECTION_OPTIONAL` of the script): a patch that touches one always carries
 /// `enable_push` (the forge ignores the whitelist fields of a patch without it).
 const PROTECTION_OPTIONAL: [&str; 10] = [
@@ -75,16 +57,16 @@ fn declared_field(rule: &Protection, key: &str) -> Option<Value> {
     }
 }
 
-/// The declared fields but the rule name on which the live rule differs, in the order above.
+/// The declared fields but the rule name on which the live rule differs, in the declaration's order.
 fn protection_diff(rule: &Protection, live: &Map<String, Value>) -> Map<String, Value> {
     let mut diff = Map::new();
-    for key in PROTECTION_FIELDS {
+    for key in &rule.order {
         if key == "rule_name" {
             continue;
         }
         if let Some(declared) = declared_field(rule, key) {
-            if live.get(key) != Some(&declared) {
-                diff.insert(key.to_owned(), declared);
+            if live.get(key.as_str()) != Some(&declared) {
+                diff.insert(key.clone(), declared);
             }
         }
     }
@@ -94,12 +76,12 @@ fn protection_diff(rule: &Protection, live: &Map<String, Value>) -> Map<String, 
 /// The JSON `to` of a `branch-protection-create` line: the declared fields but the rule name.
 fn protection_to(rule: &Protection) -> Map<String, Value> {
     let mut to = Map::new();
-    for key in PROTECTION_FIELDS {
+    for key in &rule.order {
         if key == "rule_name" {
             continue;
         }
         if let Some(value) = declared_field(rule, key) {
-            to.insert(key.to_owned(), value);
+            to.insert(key.clone(), value);
         }
     }
     to
