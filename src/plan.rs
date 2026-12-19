@@ -820,47 +820,51 @@ impl<'a> Planner<'a> {
     pub fn run(&mut self) -> Result<(u32, Vec<Drift>)> {
         let mut hook_failure: Option<Failure> = None;
         let mut pending: Vec<Map<String, Value>> = Vec::new();
-        {
-            let hooks = self.declaration.system_hooks.clone();
-            let mut globals = crate::global_objects::Globals {
-                admin: self.admin,
-                editor: self.editor,
-                apply: self.apply,
-                secrets: self.secrets.clone(),
-                rotate: self.rotate,
-                changes: self.changes,
-                lines: Vec::new(),
-            };
-            let result = crate::global_objects::system_hooks(&mut globals, &hooks);
-            self.changes = globals.changes;
-            pending.extend(globals.lines);
-            for line in pending.drain(..) {
-                self.record_global(line);
-            }
-            if let Err(error) = result {
-                hook_failure = Some(error);
-            }
-        }
-        {
-            let apps = self.declaration.oauth2_applications.clone();
-            let mut globals = crate::global_objects::Globals {
-                admin: self.admin,
-                editor: self.editor,
-                apply: self.apply,
-                secrets: self.secrets.clone(),
-                rotate: self.rotate,
-                changes: self.changes,
-                lines: Vec::new(),
-            };
-            let result = crate::global_objects::oauth2_applications(&mut globals, &apps);
-            self.changes = globals.changes;
-            pending.extend(globals.lines);
-            for line in pending.drain(..) {
-                self.record_global(line);
-            }
-            if let Err(error) = result {
-                if hook_failure.is_none() {
+        // The forge-wide kinds (system hooks, OAuth2 applications) belong to no repository: a run restricted by
+        // `--only` leaves them alone, as it leaves the organizations.
+        if self.only.is_none() {
+            {
+                let hooks = self.declaration.system_hooks.clone();
+                let mut globals = crate::global_objects::Globals {
+                    admin: self.admin,
+                    editor: self.editor,
+                    apply: self.apply,
+                    secrets: self.secrets.clone(),
+                    rotate: self.rotate,
+                    changes: self.changes,
+                    lines: Vec::new(),
+                };
+                let result = crate::global_objects::system_hooks(&mut globals, &hooks);
+                self.changes = globals.changes;
+                pending.extend(globals.lines);
+                for line in pending.drain(..) {
+                    self.record_global(line);
+                }
+                if let Err(error) = result {
                     hook_failure = Some(error);
+                }
+            }
+            {
+                let apps = self.declaration.oauth2_applications.clone();
+                let mut globals = crate::global_objects::Globals {
+                    admin: self.admin,
+                    editor: self.editor,
+                    apply: self.apply,
+                    secrets: self.secrets.clone(),
+                    rotate: self.rotate,
+                    changes: self.changes,
+                    lines: Vec::new(),
+                };
+                let result = crate::global_objects::oauth2_applications(&mut globals, &apps);
+                self.changes = globals.changes;
+                pending.extend(globals.lines);
+                for line in pending.drain(..) {
+                    self.record_global(line);
+                }
+                if let Err(error) = result {
+                    if hook_failure.is_none() {
+                        hook_failure = Some(error);
+                    }
                 }
             }
         }
@@ -1186,8 +1190,10 @@ impl<'a> Planner<'a> {
         }
         self.derived_protections(&repos, &derived)?;
         self.save_probes();
-        crate::org_objects::teams(self, &live_orgs)?;
-        crate::org_objects::org_actions_secrets(self, &live_orgs)?;
+        if self.only.is_none() {
+            crate::org_objects::teams(self, &live_orgs)?;
+            crate::org_objects::org_actions_secrets(self, &live_orgs)?;
+        }
         // Record digests only after a successful run (exit 0 or 3).
         self.record_digests(&repos, &selected, &stored_digests, &derived)?;
         self.report.line(

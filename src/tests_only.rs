@@ -331,3 +331,40 @@ fn digests_are_neither_read_nor_written_with_only() {
         "{\"format\":1,\"entries\":{}}\n"
     );
 }
+
+/// The forge-wide kinds (system hooks, OAuth2 applications, teams, organization secrets) are not a repository's: with
+/// `--only` they are neither read nor written, in a plan or in an apply.
+#[test]
+fn a_restricted_run_leaves_the_forge_wide_kinds_alone() {
+    let (fake, mut d) = three_repos();
+    d["system_hooks"] = json!([{"type": "forgejo", "url": "https://hooks.example/s", "content_type": "json",
+        "events": ["push"], "branch_filter": "*", "active": true, "secret": "brain:forge.yml:hmac"}]);
+    d["oauth2_applications"] = json!([{"name": "tool", "redirect_uris": ["http://127.0.0.1/"], "confidential_client": false}]);
+    d["organizations"]["team"]["teams"] =
+        json!({"yard": {"permission": "write", "repositories": ["a"]}});
+    d["org_actions_secrets"] =
+        json!([{"name": "ONE", "secret": "secrets/v.enc", "organizations": ["team"]}]);
+    let plan = run_with(&d, &admin_of(&fake), only_options(&["team/a"], None));
+    plan.result.unwrap();
+    let (admin, editor) = crate::tests_repos::pair(&fake);
+    let mut options = only_options(&["team/a"], None);
+    options.secrets = Some(secret_dir());
+    crate::tests_repos::apply_with(&d, &admin, &editor, options)
+        .result
+        .unwrap();
+    let all: Vec<String> = fake.requests().iter().map(|r| r.path.clone()).collect();
+    for kind in ["/admin/", "/user/", "/teams", "/actions/secrets"] {
+        assert!(
+            !all.iter().any(|p| p.contains(kind)),
+            "{kind} was asked for: {all:?}"
+        );
+    }
+    assert!(
+        !fake
+            .writes()
+            .iter()
+            .any(|w| !w.path.starts_with("/repos/team/a")),
+        "{:?}",
+        fake.writes()
+    );
+}
