@@ -14,7 +14,7 @@ branch protections), teams, organization Actions secrets, system hooks and OAuth
 slice, of `scripts/forge-state.py` of the infra repository; the declaration (`configs/forge/forge-state.json`) does not
 change format.
 
-Status: pilot (`0.1.0`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
+Status: pilot (`0.2.0`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
 tests carried over) and, read-only, against the live forge.
 
 | Mode | State |

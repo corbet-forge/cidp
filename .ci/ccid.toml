@@ -15,3 +15,17 @@ runs_on = "linux"
 checks = ["test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
+
+# The release build: one static x86_64 Linux binary, built only when a release is dispatched (`.ci/release.toml`).
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
+[publish]
+
+[runtime]
+tools = []
+
+[toolchain]
