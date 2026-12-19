@@ -1,7 +1,10 @@
 //! The forge token: one value, from a plain file of a secret volume (`--token-dir`) or from the brain's sops store.
 //! It is held in a [`cidf::Token`] (never printed) and goes nowhere but the `Authorization` header.
-use std::path::Path;
+use regex::Regex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 /// The token of the forge named `forge` (`forgejo`): the file `<token_dir>/<forge>`, or `api_token` of
 /// `<secrets>/<forge>.yml` decrypted by sops (one value only, never the whole file).
@@ -30,6 +33,127 @@ pub fn token(secrets: &Path, token_dir: Option<&Path>, forge: &str) -> Result<ci
     Ok(cidf::Token::new(value))
 }
 
+/// The values of the hooks and of the organization Actions secrets of the declaration, one at a time and never printed:
+/// `secrets/<name>.enc` of the infra tree, or `brain:<file>.yml:<key>` of the brain's sops files. With a directory (the
+/// unit's runtime directory, where a privileged pre-step has put the decrypted values) the value is the file
+/// `secrets__<name>.enc` (every `/` of the name is `__`) or `brain__<file>.yml__<key>`; without one it is decrypted by
+/// sops. The values are held only here; there is no `Debug`.
+// Read by the slices that port hooks, system hooks and organization secrets (the next ones).
+#[allow(dead_code)]
+pub struct Secrets {
+    directory: Option<PathBuf>,
+    root: PathBuf,
+    brain: PathBuf,
+    cache: Mutex<HashMap<String, String>>,
+}
+
+#[allow(dead_code)]
+impl Secrets {
+    /// `root`: the infra tree (`secrets/<name>.enc` is below it); `brain`: the brain's secrets directory.
+    pub fn new(directory: Option<&Path>, root: &Path, brain: &Path) -> Self {
+        Self {
+            directory: directory.map(Path::to_path_buf),
+            root: root.to_path_buf(),
+            brain: brain.to_path_buf(),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn sops(args: &[&str], file: &Path) -> Result<String, String> {
+        let output = Command::new("sops")
+            .args(args)
+            .arg(file)
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("sops cannot run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("sops could not decrypt {}", file.display()));
+        }
+        String::from_utf8(output.stdout).map_err(|_| "a secret is not text".to_owned())
+    }
+
+    /// One value: a `secrets/<name>.enc` or `brain:<file>.yml:<key>`. Not one line is an error.
+    pub fn get(&self, relative: &str) -> Result<String, String> {
+        if let Some(value) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(relative)
+        {
+            return Ok(value.clone());
+        }
+        let brain =
+            Regex::new(r"^brain:([A-Za-z0-9_.-]+\.yml):([a-z_]+)$").expect("a fixed pattern");
+        let raw = if let Some(found) = brain.captures(relative) {
+            let (file, key) = (&found[1], &found[2]);
+            match &self.directory {
+                Some(directory) => {
+                    std::fs::read_to_string(directory.join(format!("brain__{file}__{key}")))
+                        .map_err(|e| format!("The hook secret cannot be read: {relative}: {e}"))?
+                }
+                None => Self::sops(
+                    &["--decrypt", "--extract", &format!("[\"{key}\"]")],
+                    &self.brain.join(file),
+                )?,
+            }
+        } else {
+            match &self.directory {
+                Some(directory) => {
+                    std::fs::read_to_string(directory.join(relative.replace('/', "__")))
+                        .map_err(|e| format!("The hook secret cannot be read: {relative}: {e}"))?
+                }
+                None => Self::sops(
+                    &[
+                        "--decrypt",
+                        "--input-type",
+                        "binary",
+                        "--output-type",
+                        "binary",
+                    ],
+                    &self.root.join(relative),
+                )?,
+            }
+        };
+        let value = raw.trim().to_owned();
+        if value.is_empty() || value.contains('\n') {
+            return Err(format!("The hook secret is not one value: {relative}"));
+        }
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(relative.to_owned(), value.clone());
+        Ok(value)
+    }
+
+    /// One `field=value` line of a sops blob in the AWS credentials style (the blob is more than one value).
+    pub fn get_field(&self, relative: &str, field: &str) -> Result<String, String> {
+        let blob = match &self.directory {
+            Some(directory) => std::fs::read_to_string(directory.join(relative.replace('/', "__")))
+                .map_err(|e| format!("The secret cannot be read: {relative}: {e}"))?,
+            None => Self::sops(
+                &[
+                    "--decrypt",
+                    "--input-type",
+                    "binary",
+                    "--output-type",
+                    "binary",
+                ],
+                &self.root.join(relative),
+            )?,
+        };
+        let values: Vec<String> = blob
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter(|(name, _)| name.trim() == field)
+            .map(|(_, value)| value.trim().to_owned())
+            .collect();
+        match values.as_slice() {
+            [one] if !one.is_empty() => Ok(one.clone()),
+            _ => Err(format!("The field {field} is not one value in {relative}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,5 +168,38 @@ mod tests {
         assert!(token(Path::new("/nonexistent"), Some(dir.path()), "gitlab").is_err());
         assert!(token(Path::new("/nonexistent"), Some(dir.path()), "bitbucket").is_err());
         assert_eq!(format!("{got:?}"), "Token(<hidden>)");
+    }
+
+    #[test]
+    fn a_secret_dir_gives_one_value_by_the_names_the_script_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secrets__team__hook.enc"), "s3cret\n").unwrap();
+        std::fs::write(
+            dir.path().join("brain__forge.yml__hmac_key"),
+            "from-brain\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("secrets__cache.enc"), "id=abc\nkey=def\n").unwrap();
+        std::fs::write(dir.path().join("secrets__two.enc"), "a\nb\n").unwrap();
+        let secrets = Secrets::new(
+            Some(dir.path()),
+            Path::new("/nonexistent"),
+            Path::new("/nonexistent"),
+        );
+        assert_eq!(secrets.get("secrets/team/hook.enc").unwrap(), "s3cret");
+        assert_eq!(
+            secrets.get("brain:forge.yml:hmac_key").unwrap(),
+            "from-brain"
+        );
+        assert_eq!(
+            secrets.get_field("secrets/cache.enc", "key").unwrap(),
+            "def"
+        );
+        assert!(secrets.get_field("secrets/cache.enc", "missing").is_err());
+        assert!(secrets
+            .get("secrets/two.enc")
+            .unwrap_err()
+            .contains("not one value"));
+        assert!(secrets.get("secrets/absent.enc").is_err());
     }
 }

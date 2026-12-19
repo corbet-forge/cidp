@@ -345,6 +345,12 @@ fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan
     options.protection_budget = cli.protection_budget;
     options.digests_path = cli.digests.clone();
     options.full_walk = cli.full;
+    options.secrets = Some(Arc::new(secrets::Secrets::new(
+        cli.secret_dir.as_deref(),
+        std::path::Path::new("."),
+        &cli.secrets,
+    )));
+    options.rotate = cli.rotate_hook_secrets;
     options
 }
 

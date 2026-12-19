@@ -142,6 +142,12 @@ pub struct Options {
     pub digests_path: Option<PathBuf>,
     /// `--full`: ignore the stored digests (new ones are still written).
     pub full_walk: bool,
+    /// The hook and Actions-secret values (`--secret-dir`, sops) and whether a rotation sends them again.
+    #[allow(dead_code)]
+    // read by the slices that port hooks, system hooks and organization secrets
+    pub secrets: Option<std::sync::Arc<crate::secrets::Secrets>>,
+    #[allow(dead_code)]
+    pub rotate: bool,
     /// The declaration file's text and the placement file's bytes, for the
     /// digest's `global` and `declared` parts (parsed once more in
     /// `walk.rs` from the same texts `main` read).
@@ -170,6 +176,8 @@ impl Options {
             protection_budget: PROTECTION_PROBE_BUDGET,
             digests_path: None,
             full_walk: false,
+            secrets: None,
+            rotate: false,
             declaration_text: None,
             placement_text: None,
             source: None,
