@@ -8,14 +8,22 @@
 //! * `moved-list`: the guard's list of moved repositories, one `destination source commit` line per `moved_from`.
 //! * `signed-push-list`: the guard's list, one `owner/repo scheme mode refs keys-list keys-dir` line per `signed_push`.
 //!
+//! With `--digests FILE`, `plan` and `apply` record each repository's digest after a successful run and read only
+//! the repositories it selects (new, changed, or expired); `--full` observes everything again. Without the flag the
+//! walk is a full walk, exactly as before. Reads run concurrently behind one adaptive gate (no fixed pace);
+//! writes stay serial and are never retried by the transport.
+//!
 //! Exit status: 0 done; 1 the run failed; 2 a usage error or a mode not yet ported; 3 drift.
+mod adaptive;
 mod declaration;
 mod derive;
 mod guard;
+mod observe;
 mod plan;
 mod report;
 mod secrets;
 mod validate;
+mod walk;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +35,8 @@ mod tests_guards;
 mod tests_protection;
 #[cfg(test)]
 mod tests_repos;
+#[cfg(test)]
+mod tests_walk;
 
 use clap::{Parser, ValueEnum};
 use declaration::{Declaration, Placement, DECLARATION, PLACEMENT};
@@ -37,8 +47,6 @@ use std::time::Duration;
 
 /// The forge this program keeps. One forge: the declaration is about it.
 const FORGE: &str = "https://forge.corbet.ch";
-/// The pause between two requests to the forge.
-const PACE: Duration = Duration::from_millis(500);
 const DRIFT_EXIT: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -104,6 +112,14 @@ struct Cli {
     /// plan, apply: only these repositories (owner/repo), nothing else
     #[arg(long, num_args = 1.., value_name = "OWNER/REPO")]
     only: Vec<String>,
+    /// plan, apply: the digests state file; repositories whose digest is
+    /// unchanged and unexpired are not read again (without it: a full walk)
+    #[arg(long, value_name = "FILE")]
+    digests: Option<PathBuf>,
+    /// plan, apply: ignore the stored digests and observe every repository
+    /// again (new digests are still written)
+    #[arg(long)]
+    full: bool,
 }
 
 fn fail(error: impl std::fmt::Display) -> ExitCode {
@@ -122,19 +138,29 @@ fn read(path: &std::path::Path) -> Result<String, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let declaration = match read(
-        &cli.declaration
-            .clone()
-            .unwrap_or_else(|| DECLARATION.into()),
-    )
-    .and_then(|text| Declaration::parse(&text))
-    {
+    let declaration_path = cli
+        .declaration
+        .clone()
+        .unwrap_or_else(|| DECLARATION.into());
+    let declaration_text = match read(&declaration_path) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    let declaration = match Declaration::parse(&declaration_text) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
+    let placement_text = match &cli.placement {
+        Some(path) => read(path),
+        None => read(&PathBuf::from(PLACEMENT)),
+    };
+    let placement_text = match placement_text {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
     let placement = match &cli.placement {
-        Some(path) => read(path).and_then(|t| Placement::parse_native(&t)),
-        None => read(&PathBuf::from(PLACEMENT)).and_then(|t| Placement::parse_file(&t)),
+        Some(_) => Placement::parse_native(&placement_text),
+        None => Placement::parse_file(&placement_text),
     };
     let placement = match placement {
         Ok(p) => p,
@@ -178,29 +204,36 @@ fn main() -> ExitCode {
             if cli.rotate_hook_secrets {
                 return not_yet("--rotate-hook-secrets", "slice 4");
             }
-            apply_mode(&cli, &declaration, &placement)
+            apply_mode(
+                &cli,
+                &declaration,
+                &placement,
+                &declaration_text,
+                &placement_text,
+            )
         }
         Mode::Check => not_yet("check", "slice 7"),
         Mode::Plan => {
             if !cli.only.is_empty() {
                 return not_yet("--only", "slice 7");
             }
-            plan_mode(&cli, &declaration, &placement)
+            plan_mode(
+                &cli,
+                &declaration,
+                &placement,
+                &declaration_text,
+                &placement_text,
+            )
         }
     }
 }
 
-/// The one paced client of a run (a redirect is read as moved, never followed), the forge and the token.
-fn client(
-    cli: &Cli,
-) -> Result<
-    (
-        cidf::http::Paced<cidf::http::Client>,
-        cidf::Forge,
-        cidf::Token,
-    ),
-    String,
-> {
+/// The transport of a run: the production client behind the adaptive gate.
+type Transport = Arc<adaptive::Adaptive<Arc<dyn cidf::http::Http>>>;
+
+/// The one adaptive client of a run (a redirect is read as moved, never followed): an AIMD gate on requests
+/// in flight, no fixed pace. The forge and the token beside it.
+fn client(cli: &Cli) -> Result<(Transport, cidf::Forge, cidf::Token), String> {
     let token = secrets::token(&cli.secrets, cli.token_dir.as_deref(), "forgejo")?;
     let client = cidf::http::Client::with(cidf::http::Settings {
         user_agent: format!("cidp/{}", env!("CARGO_PKG_VERSION")),
@@ -210,44 +243,90 @@ fn client(
         ..cidf::http::Settings::default()
     });
     let forge = cidf::Forge::new(cidf::Kind::Forgejo, FORGE).map_err(|e| e.to_string())?;
-    Ok((cidf::http::Paced::new(client, PACE), forge, token))
+    let inner: Arc<dyn cidf::http::Http> = Arc::new(client);
+    Ok((Arc::new(adaptive::Adaptive::new(inner)), forge, token))
 }
 
 const NOT_YET: &str =
     "hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks and OAuth2 \
      applications are not yet ported";
 
-fn plan_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> ExitCode {
-    let (paced, forge, token) = match client(cli) {
+fn plan_mode(
+    cli: &Cli,
+    declaration: &Declaration,
+    placement: &Placement,
+    declaration_text: &str,
+    placement_text: &str,
+) -> ExitCode {
+    let (gate, forge, token) = match client(cli) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
     // a plan only looks: its transport refuses everything but GET and HEAD, whatever the code above asks for, and the
     // planner it builds holds no editor
-    let admin = cidf::administer(forge, Arc::new(cidf::http::ReadOnly(paced)), Some(token));
+    let admin = cidf::administer(
+        forge.clone(),
+        Arc::new(cidf::http::ReadOnly(gate.clone())),
+        Some(token.clone()),
+    );
     eprintln!(
         "cidp: this plan covers the organizations and the repositories (settings, topics, CI, visibility, history, the derived correction of existing branch protections); {NOT_YET}"
     );
-    let options = options(cli, cli.state_dir.clone(), placement);
+    let mut options = options(cli, cli.state_dir.clone(), placement);
+    options.declaration_text = Some(declaration_text.to_owned());
+    options.placement_text = Some(placement_text.to_owned());
+    let admin_maker: Arc<dyn Fn() -> cidf::Admin + Send + Sync> = {
+        let forge = forge.clone();
+        let gate = gate.clone();
+        let token = token.clone();
+        Arc::new(move || {
+            cidf::administer(
+                forge.clone(),
+                Arc::new(cidf::http::ReadOnly(gate.clone())),
+                Some(token.clone()),
+            )
+        })
+    };
     let mut planner = plan::Planner::new(declaration, &admin, report::Report::stdout(), options);
+    planner = planner.with_gate(gate.clone(), admin_maker);
     exit_of(planner.run())
 }
 
 /// Apply: the plan's changes for the organizations and the repositories, each read back. This is the one mode that holds
-/// an editor; the reads and the writes share one paced transport.
-fn apply_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> ExitCode {
-    let (paced, forge, token) = match client(cli) {
+/// an editor; the reads and the writes share one adaptive transport.
+fn apply_mode(
+    cli: &Cli,
+    declaration: &Declaration,
+    placement: &Placement,
+    declaration_text: &str,
+    placement_text: &str,
+) -> ExitCode {
+    let (gate, forge, token) = match client(cli) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
     // the second guard under the typed bodies: no write but a repository's creation may carry a visibility field
-    let http: Arc<dyn cidf::http::Http> = Arc::new(guard::NoVisibilityWrite(paced));
+    let http: Arc<dyn cidf::http::Http> = Arc::new(guard::NoVisibilityWrite(gate.clone()));
     let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
-    let editor = cidf::editor(forge, http, Some(token));
+    let editor = cidf::editor(forge.clone(), http, Some(token.clone()));
     eprintln!(
         "cidp: this apply covers the organizations and the repositories (description, create, settings, topics, the derived correction of existing branch protections); {NOT_YET}"
     );
-    let options = options(cli, None, placement);
+    let mut options = options(cli, None, placement);
+    options.declaration_text = Some(declaration_text.to_owned());
+    options.placement_text = Some(placement_text.to_owned());
+    let admin_maker: Arc<dyn Fn() -> cidf::Admin + Send + Sync> = {
+        let forge = forge.clone();
+        let gate = gate.clone();
+        let token = token.clone();
+        Arc::new(move || {
+            cidf::administer(
+                forge.clone(),
+                Arc::new(guard::NoVisibilityWrite(gate.clone())),
+                Some(token.clone()),
+            )
+        })
+    };
     let mut planner = plan::Planner::with_editor(
         declaration,
         &admin,
@@ -255,6 +334,7 @@ fn apply_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> Ex
         report::Report::stdout(),
         options,
     );
+    planner = planner.with_gate(gate.clone(), admin_maker);
     exit_of(planner.run())
 }
 
@@ -263,6 +343,8 @@ fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan
     let mut options = plan::Options::new(&placement.contributed_paths(), state_dir);
     options.budget = cli.ci_probe_budget;
     options.protection_budget = cli.protection_budget;
+    options.digests_path = cli.digests.clone();
+    options.full_walk = cli.full;
     options
 }
 

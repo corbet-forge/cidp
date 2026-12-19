@@ -23,7 +23,7 @@ against the live forge. What is not in the table does not exist yet: those modes
 | `forbidden-list` | the forge guard's list, byte-equal to the script's |
 | `moved-list` | the guard's list of moved repositories (`moved_from`): one `destination source commit` line each, byte-equal to the script's |
 | `signed-push-list` | the guard's list of the repositories whose pushes must be signed (`signed_push`): one `owner/repo scheme mode refs keys-list keys-dir` line each, byte-equal to the script's |
-| `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics, and the derived correction of an existing branch protection's required status checks (`branch-protection-derived-update`; none is ever created). `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is; one declared archived is also left out of the derived protection correction in the run that archives it, which the script is not: the forge answers 423 there). Not yet: hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks, OAuth2 applications |
+| `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics, and the derived correction of an existing branch protection's required status checks (`branch-protection-derived-update`; none is ever created). With `--digests`, only selected repositories are read per-repository. `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is; one declared archived is also left out of the derived protection correction in the run that archives it, which the script is not: the forge answers 423 there). Not yet: hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks, OAuth2 applications |
 | `apply` | organizations and repositories: the organization description, create, settings, topics, the derived correction of an existing branch protection; each write is read back and a write the forge does not show is an error. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is). Not yet: the same for hooks, keys, declared protections, teams, secrets, system hooks and applications |
 | `check`, `--only`, the verdict of `apply --state-dir`, `--rotate-hook-secrets` | not yet |
 
@@ -32,17 +32,25 @@ cidp validate                      # in an infra checkout: configs/forge/forge-s
 cidp forbidden-list
 cidp moved-list
 cidp signed-push-list
-cidp plan --secrets ~/agents/knowledge/secrets [--state-dir DIR]
-cidp apply --secrets ~/agents/knowledge/secrets
+cidp plan --secrets ~/agents/knowledge/secrets [--state-dir DIR] [--digests FILE] [--full]
+cidp apply --secrets ~/agents/knowledge/secrets [--digests FILE] [--full]
 ```
 
 `plan` and `apply` read the rendered workflows of the repositories whose protection they derive (one listing and one read per
 file, cached in `--state-dir` like the CI probe): `--protection-budget N` (default 400) and `--ci-probe-budget N` (default 160)
 limit the requests of one run; what a run does not reach is left to the next.
 
+With `--digests FILE`, a successful run records every clean repository's digest (written atomically, only on
+success), and the next run reads only the repositories it selects -- new, changed (its listing view, its declaration
+entry, the global declaration or placement, or this program's source moved), or expired after the probe TTL --
+while the listing and the visibility comparison still run for every repository. `--full` ignores the stored
+digests and observes everything again (new ones are still written). The per-repository reads of the selected
+repositories run concurrently behind one adaptive gate (an AIMD limit on requests in flight, no fixed pace);
+writes stay serial and a write is never retried by the transport.
+
 Exit status: 0 done, 1 the run failed, 2 usage error or a mode not yet ported, 3 drift (`plan`).
 
-`apply` writes to the live forge. `plan` sends GET requests only, one every 0.5 s, never follows a redirect, and takes the token as one value: from
+`apply` writes to the live forge. `plan` sends GET requests only, never follows a redirect, and takes the token as one value: from
 `api_token` of `<secrets>/forgejo.yml` through sops, or from the file `<token-dir>/forgejo`. Nothing secret is printed.
 Visibility is compared and reported, never written: the typed bodies of the write side have no such field, and under them
 the apply transport refuses any write other than a repository's creation whose JSON body carries `private`, `visibility`,
