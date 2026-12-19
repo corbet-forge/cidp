@@ -49,13 +49,27 @@ pub struct Secrets {
 
 #[allow(dead_code)]
 impl Secrets {
-    /// `root`: the infra tree (`secrets/<name>.enc` is below it); `brain`: the brain's secrets directory.
+    /// `root`: the infra tree (`secrets/<name>.enc` is below it; the caller names it, `main` takes the current directory,
+    /// as the declaration's own default path does); `brain`: the brain's secrets directory.
     pub fn new(directory: Option<&Path>, root: &Path, brain: &Path) -> Self {
         Self {
             directory: directory.map(Path::to_path_buf),
             root: root.to_path_buf(),
             brain: brain.to_path_buf(),
             cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The name of a secret of the infra tree is `secrets/<name>.enc` with no directory part: the declaration is validated
+    /// to that shape, and it is checked again here, so that no absolute or `..` name can ever reach `sops`.
+    fn check_name(relative: &str) -> Result<(), String> {
+        let shape = Regex::new(r"^secrets/[A-Za-z0-9_.-]+\.enc$").expect("a fixed pattern");
+        if shape.is_match(relative) && !relative.contains("..") {
+            Ok(())
+        } else {
+            Err(format!(
+                "The secret name is not secrets/<name>.enc: {relative}"
+            ))
         }
     }
 
@@ -97,6 +111,7 @@ impl Secrets {
                 )?,
             }
         } else {
+            Self::check_name(relative)?;
             match &self.directory {
                 Some(directory) => {
                     std::fs::read_to_string(directory.join(relative.replace('/', "__")))
@@ -127,6 +142,7 @@ impl Secrets {
 
     /// One `field=value` line of a sops blob in the AWS credentials style (the blob is more than one value).
     pub fn get_field(&self, relative: &str, field: &str) -> Result<String, String> {
+        Self::check_name(relative)?;
         let blob = match &self.directory {
             Some(directory) => std::fs::read_to_string(directory.join(relative.replace('/', "__")))
                 .map_err(|e| format!("The secret cannot be read: {relative}: {e}"))?,
@@ -173,7 +189,7 @@ mod tests {
     #[test]
     fn a_secret_dir_gives_one_value_by_the_names_the_script_uses() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("secrets__team__hook.enc"), "s3cret\n").unwrap();
+        std::fs::write(dir.path().join("secrets__hook.enc"), "s3cret\n").unwrap();
         std::fs::write(
             dir.path().join("brain__forge.yml__hmac_key"),
             "from-brain\n",
@@ -186,7 +202,7 @@ mod tests {
             Path::new("/nonexistent"),
             Path::new("/nonexistent"),
         );
-        assert_eq!(secrets.get("secrets/team/hook.enc").unwrap(), "s3cret");
+        assert_eq!(secrets.get("secrets/hook.enc").unwrap(), "s3cret");
         assert_eq!(
             secrets.get("brain:forge.yml:hmac_key").unwrap(),
             "from-brain"
@@ -201,5 +217,34 @@ mod tests {
             .unwrap_err()
             .contains("not one value"));
         assert!(secrets.get("secrets/absent.enc").is_err());
+    }
+
+    #[test]
+    fn a_name_outside_secrets_enc_never_reaches_sops_or_the_directory() {
+        let secrets = Secrets::new(None, Path::new("/nonexistent"), Path::new("/nonexistent"));
+        for bad in [
+            "/etc/shadow",
+            "../x.enc",
+            "secrets/../x.enc",
+            "secrets/a/b.enc",
+            "secrets/a",
+            "other/a.enc",
+            "secrets/..enc.x",
+        ] {
+            assert!(
+                secrets
+                    .get(bad)
+                    .unwrap_err()
+                    .contains("not secrets/<name>.enc"),
+                "{bad}"
+            );
+            assert!(
+                secrets
+                    .get_field(bad, "k")
+                    .unwrap_err()
+                    .contains("not secrets/<name>.enc"),
+                "{bad}"
+            );
+        }
     }
 }
