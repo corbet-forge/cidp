@@ -1189,6 +1189,8 @@ fn probes_are_cached_by_updated_at_and_limited_per_run() {
     let plan = run_with(&ci_declaration(json!({})), &admin3, {
         let mut o = Options::new(&contributed(), None);
         o.budget = 2;
+        // the derived protection reads files too: not counted here (the source's test sets its budget to 0)
+        o.protection_budget = 0;
         o
     });
     plan.result.unwrap();
@@ -1220,6 +1222,7 @@ fn a_cache_entry_without_code_is_probed_again() {
     );
     let mut options = Options::new(&[], Some(dir.path().to_owned()));
     options.now = Box::new(|| 1001.0);
+    options.protection_budget = 0; // only the CI probe is counted here
     run_with(&ci_declaration(json!({})), &admin, options)
         .result
         .unwrap();

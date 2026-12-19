@@ -5,9 +5,12 @@
 //! * `apply`: the plan's changes for organizations and repositories, each read back (the rest, and the verdict of
 //!   `--state-dir`, not yet); `check`: not yet ported.
 //! * `forbidden-list`: the forge guard's list, one `owner/repo commit` line per forbidden commit.
+//! * `moved-list`: the guard's list of moved repositories, one `destination source commit` line per `moved_from`.
+//! * `signed-push-list`: the guard's list, one `owner/repo scheme mode refs keys-list keys-dir` line per `signed_push`.
 //!
 //! Exit status: 0 done; 1 the run failed; 2 a usage error or a mode not yet ported; 3 drift.
 mod declaration;
+mod derive;
 mod guard;
 mod plan;
 mod report;
@@ -16,6 +19,10 @@ mod validate;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_guards;
+#[cfg(test)]
+mod tests_protection;
 #[cfg(test)]
 mod tests_repos;
 
@@ -44,6 +51,10 @@ enum Mode {
     Check,
     /// The forge guard's list: one `owner/repo commit` line per declared forbidden commit
     ForbiddenList,
+    /// The forge guard's list of moved repositories: one `destination source commit` line per declared `moved_from`
+    MovedList,
+    /// The forge guard's signed-push list: one `owner/repo scheme mode refs keys-list keys-dir` line per `signed_push`
+    SignedPushList,
 }
 
 #[derive(Parser, Debug)]
@@ -78,6 +89,13 @@ struct Cli {
     /// check: a directory with a repository SSH key per forge and known_hosts
     #[arg(long)]
     ssh_dir: Option<PathBuf>,
+    /// plan, apply: requests per run for the CI derivation (a first plan may read every repository at once)
+    #[arg(long, default_value_t = plan::CI_PROBE_BUDGET)]
+    ci_probe_budget: u32,
+    /// plan, apply: requests per run for reading the rendered workflows of the derived branch protections (a first plan
+    /// or apply may take them all)
+    #[arg(long, default_value_t = plan::PROTECTION_PROBE_BUDGET)]
+    protection_budget: u32,
     /// apply: send every declared hook's secret again (after a rotation of its file)
     #[arg(long)]
     rotate_hook_secrets: bool,
@@ -126,6 +144,14 @@ fn main() -> ExitCode {
     match cli.mode {
         Mode::ForbiddenList => {
             print!("{}", validate::forbidden_list(&declaration));
+            ExitCode::SUCCESS
+        }
+        Mode::MovedList => {
+            print!("{}", validate::moved_list(&declaration));
+            ExitCode::SUCCESS
+        }
+        Mode::SignedPushList => {
+            print!("{}", validate::signed_push_list(&declaration));
             ExitCode::SUCCESS
         }
         Mode::Validate => {
@@ -186,7 +212,7 @@ fn client(
 }
 
 const NOT_YET: &str =
-    "hooks, deploy keys, branch protections, teams, organization secrets, system hooks and OAuth2 \
+    "hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks and OAuth2 \
      applications are not yet ported";
 
 fn plan_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> ExitCode {
@@ -198,9 +224,9 @@ fn plan_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> Exi
     // planner it builds holds no editor
     let admin = cidf::administer(forge, Arc::new(cidf::http::ReadOnly(paced)), Some(token));
     eprintln!(
-        "cidp: this plan covers the organizations and the repositories (settings, topics, CI, visibility, history); {NOT_YET}"
+        "cidp: this plan covers the organizations and the repositories (settings, topics, CI, visibility, history, the derived correction of existing branch protections); {NOT_YET}"
     );
-    let options = plan::Options::new(&placement.contributed_paths(), cli.state_dir.clone());
+    let options = options(cli, cli.state_dir.clone(), placement);
     let mut planner = plan::Planner::new(declaration, &admin, report::Report::stdout(), options);
     exit_of(planner.run())
 }
@@ -217,9 +243,9 @@ fn apply_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> Ex
     let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
     let editor = cidf::editor(forge, http, Some(token));
     eprintln!(
-        "cidp: this apply covers the organizations and the repositories (description, create, settings, topics); {NOT_YET}"
+        "cidp: this apply covers the organizations and the repositories (description, create, settings, topics, the derived correction of existing branch protections); {NOT_YET}"
     );
-    let options = plan::Options::new(&placement.contributed_paths(), None);
+    let options = options(cli, None, placement);
     let mut planner = plan::Planner::with_editor(
         declaration,
         &admin,
@@ -228,6 +254,14 @@ fn apply_mode(cli: &Cli, declaration: &Declaration, placement: &Placement) -> Ex
         options,
     );
     exit_of(planner.run())
+}
+
+/// The options of a run: the contributed projects of the placement, the state directory and the two request budgets.
+fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan::Options {
+    let mut options = plan::Options::new(&placement.contributed_paths(), state_dir);
+    options.budget = cli.ci_probe_budget;
+    options.protection_budget = cli.protection_budget;
+    options
 }
 
 fn exit_of(result: plan::Result<(u32, Vec<plan::Drift>)>) -> ExitCode {

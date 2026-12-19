@@ -1,7 +1,9 @@
 //! The rules of the declaration that its types cannot hold: patterns, counts, and the references between its parts.
 //! The refusals and their words are those of `scripts/forge-state.py` `validate()`.
-use crate::declaration::{Declaration, Placement, Targets, Visibility, PLACEMENT};
+use crate::declaration::{Declaration, Placement, Repo, Targets, Visibility, PLACEMENT};
+use indexmap::IndexMap;
 use regex::Regex;
+use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -58,6 +60,167 @@ fn name_ok(text: &str) -> bool {
 
 fn http(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// `moved_from`: a non-empty list of `{"repo": "owner/repo", "at": "<commit id>"}`, each repo once (any case). No
+/// component of a name starts with a dot, so none is `..`.
+fn check_moved_shape(name: &str, moved: &Value) -> Result<()> {
+    let invalid = || format!("Invalid moved_from: {name}");
+    let list = moved
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(invalid)?;
+    let mut seen = HashSet::new();
+    for item in list {
+        let object = item.as_object().ok_or_else(invalid)?;
+        let (Some(repo), Some(at)) = (
+            object.get("repo").and_then(Value::as_str),
+            object.get("at").and_then(Value::as_str),
+        ) else {
+            return Err(invalid());
+        };
+        if object.len() != 2
+            || !pattern!("[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*").is_match(repo)
+            || !pattern!("[0-9a-f]{40}|[0-9a-f]{64}").is_match(at)
+            || !seen.insert(repo.to_lowercase())
+        {
+            return Err(invalid());
+        }
+    }
+    if list.iter().any(|m| {
+        m["repo"]
+            .as_str()
+            .is_some_and(|r| r.to_lowercase() == name.to_lowercase())
+    }) {
+        return Err(format!("moved_from names the repository itself: {name}"));
+    }
+    Ok(())
+}
+
+/// `signed_push`: `{"scheme": openpgp|present, "mode": observe|enforce, "refs": [full ref names, `*` globs],
+/// "keys": {"list": path, "dir": path}}`; `keys` only for openpgp (and then required).
+fn check_signed_push_shape(name: &str, signed: &Value) -> Result<()> {
+    let invalid = || format!("Invalid signed_push: {name}");
+    let object = signed.as_object().ok_or_else(invalid)?;
+    let text = |key: &str| object.get(key).and_then(Value::as_str);
+    if !["scheme", "mode", "refs"]
+        .iter()
+        .all(|k| object.contains_key(*k))
+        || object
+            .keys()
+            .any(|k| !["scheme", "mode", "refs", "keys"].contains(&k.as_str()))
+        || !matches!(text("scheme"), Some("openpgp" | "present"))
+        || !matches!(text("mode"), Some("observe" | "enforce"))
+    {
+        return Err(invalid());
+    }
+    // a full ref name; `*` is the hook's glob; no `..`, no empty component, no comma or space (the list is split on them)
+    let refs_ok = object["refs"].as_array().is_some_and(|refs| {
+        !refs.is_empty()
+            && refs.iter().collect::<HashSet<_>>().len() == refs.len()
+            && refs.iter().all(|r| {
+                r.as_str().is_some_and(|r| {
+                    pattern!("refs/[A-Za-z0-9._*-]+(/[A-Za-z0-9._*-]+)*").is_match(r)
+                        && !r.contains("..")
+                        && !r.ends_with(".lock")
+                })
+            })
+    });
+    if !refs_ok {
+        return Err(format!("Invalid signed_push refs: {name}"));
+    }
+    // an absent `keys` and an explicit null are the same thing to the script this program replaces
+    let keys = object.get("keys").filter(|k| !k.is_null());
+    if text("scheme") == Some("present") {
+        if keys.is_some() {
+            return Err(format!(
+                "signed_push scheme present takes no keys (it only asks that a signature exists): {name}"
+            ));
+        }
+    } else {
+        // a path inside the repository: no leading slash or dot component, so no `..`
+        let path_ok = |v: &Value| {
+            v.as_str().is_some_and(|p| {
+                pattern!("[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*").is_match(p)
+                    && !p.contains("..")
+            })
+        };
+        let ok = keys.and_then(Value::as_object).is_some_and(|k| {
+            k.len() == 2 && k.get("list").is_some_and(path_ok) && k.get("dir").is_some_and(path_ok)
+        });
+        if !ok {
+            return Err(format!(
+                "signed_push scheme openpgp needs keys {{list, dir}}, paths inside the repository: {name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The copy providers a repository has in the placement (none when it has no entry: no copy is declared). Forgejo
+/// paths are case-insensitive, and the placement may spell one in another case.
+fn placement_providers<'a>(placement: &'a Placement, path: &str) -> HashSet<&'a str> {
+    let path = path.to_lowercase();
+    placement
+        .repositories
+        .iter()
+        .filter(|r| r.path.to_lowercase() == path)
+        .flat_map(|r| r.destinations.iter().map(|d| d.provider.as_str()))
+        .collect()
+}
+
+/// The guard does not scan a blob again that a declared source holds, so the destination must not reach readers the
+/// source does not have. A public source (and every public ancestor of it) allows any destination. A source that is
+/// not public (or has a non-public ancestor) allows only a PRIVATE destination of the SAME owner, and, when the
+/// placement is given, with no copy provider that the source lacks (a destination without a placement entry has no
+/// copy yet; the check runs again when placement adds one). The ancestors are the sources of the sources: a chain is
+/// judged as a whole. `moved_from` stays declared for good: it is what refuses a later public flip of the destination.
+fn check_moved_audience(
+    repos: &IndexMap<String, Repo>,
+    placement: Option<&Placement>,
+) -> Result<()> {
+    for (name, entry) in repos {
+        if entry.moved_from.is_none() {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&str> = entry.moved().into_iter().map(|(repo, _)| repo).collect();
+        while let Some(source) = stack.pop() {
+            if !seen.insert(source) {
+                continue;
+            }
+            let Some(declared) = repos.get(source) else {
+                return Err(format!(
+                    "moved_from names an undeclared repository: {name} <- {source}"
+                ));
+            };
+            stack.extend(declared.moved().into_iter().map(|(repo, _)| repo));
+            if declared.visibility == Visibility::Public {
+                continue;
+            }
+            if entry.visibility != Visibility::Private {
+                return Err(format!(
+                    "A public repository cannot be moved from a non-public one: {name} <- {source}"
+                ));
+            }
+            let owner = |n: &str| n.split('/').next().unwrap_or_default().to_lowercase();
+            if owner(source) != owner(name) {
+                return Err(format!(
+                    "A non-public source moves only into a repository of the same owner: {name} <- {source}"
+                ));
+            }
+            if let Some(placement) = placement {
+                if !placement_providers(placement, name)
+                    .is_subset(&placement_providers(placement, source))
+                {
+                    return Err(format!(
+                        "The destination has a copy provider that the non-public source lacks: {name} <- {source}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Result<()> {
@@ -193,6 +356,9 @@ pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Res
         }
         let only_visibility = entry.create.is_none()
             && entry.forbidden_commits.is_none()
+            && entry.moved_from.is_none()
+            && entry.signed_push.is_none()
+            && entry.derived_protection.is_none()
             && entry.settings.is_none()
             && entry.topics.is_none()
             && entry.hooks.is_none()
@@ -216,6 +382,12 @@ pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Res
             .any(|oid| !pattern!("[0-9a-f]{40}|[0-9a-f]{64}").is_match(oid))
         {
             return Err(format!("Invalid private-history exclusion: {name}"));
+        }
+        if let Some(moved) = &entry.moved_from {
+            check_moved_shape(name, moved)?;
+        }
+        if let Some(signed) = &entry.signed_push {
+            check_signed_push_shape(name, signed)?;
         }
         for (key, value) in entry.settings.iter().flatten() {
             let typed = (SETTINGS_BOOL.contains(&key.as_str()) && value.is_boolean())
@@ -278,6 +450,15 @@ pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Res
                 return Err(format!("One branch protection declared twice: {name}"));
             }
         }
+        if entry
+            .derived_protection
+            .as_ref()
+            .is_some_and(|v| *v != Value::Bool(false))
+        {
+            return Err(format!(
+                "derived_protection can only be false (an opt-out of the derived branch protection): {name}"
+            ));
+        }
         if let Some(keys) = &entry.deploy_keys {
             for key in keys {
                 if key.title.is_empty()
@@ -326,6 +507,7 @@ pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Res
             ));
         }
     }
+    check_moved_audience(repos, placement)?;
     if let Some(placement) = placement {
         // cfrg native verifies every source's and destination's visibility against the placement's `private` flag, so
         // the placement must state what the declaration states (both describe what is, neither changes it).
@@ -367,6 +549,76 @@ pub fn forbidden_list(declaration: &Declaration) -> String {
     let mut text = String::from(
         "# GENERATED by infra scripts/forge-state.py forbidden-list from configs/forge/forge-state.json (forbidden_commits): one line per commit that\n\
          # the pre-receive hook forbidden-commits refuses in a push to that repository. Do not edit; regenerate.\n",
+    );
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+/// The forge guard's moved-from list: a header and one `destination source commit` line per declared `moved_from`,
+/// lower-case names (Forgejo's paths), sorted. The pre-receive hook secret-scan does not refuse a blob that is in the
+/// history of that commit of the declared source.
+pub fn moved_list(declaration: &Declaration) -> String {
+    let mut lines: Vec<String> = declaration
+        .repositories
+        .iter()
+        .flat_map(|(name, entry)| {
+            entry.moved().into_iter().map(move |(source, at)| {
+                format!("{} {} {at}", name.to_lowercase(), source.to_lowercase())
+            })
+        })
+        .collect();
+    lines.sort();
+    let mut text = String::from(
+        "# GENERATED by infra scripts/forge-state.py moved-list from configs/forge/forge-state.json (moved_from): one line `destination source commit` (lower-case owner/repo,\n\
+         # the source's commit that was reviewed) per repository that was moved with its history. The pre-receive hook secret-scan does not refuse a blob that is in the\n\
+         # history of that commit of the declared source. Do not edit; regenerate.\n",
+    );
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+/// The forge guard's signed-push list: a header and one `owner/repo scheme mode refs keys-list keys-dir` line per
+/// declared `signed_push`, lower-case names (Forgejo's paths), sorted; `-` where keys do not apply.
+pub fn signed_push_list(declaration: &Declaration) -> String {
+    let mut lines: Vec<String> = declaration
+        .repositories
+        .iter()
+        .filter_map(|(name, entry)| {
+            let signed = entry.signed_push.as_ref()?;
+            let text =
+                |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("-").to_owned();
+            let refs: Vec<&str> = signed["refs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let keys = signed.get("keys").cloned().unwrap_or(Value::Null);
+            Some(
+                [
+                    name.to_lowercase(),
+                    text(signed, "scheme"),
+                    text(signed, "mode"),
+                    refs.join(","),
+                    text(&keys, "list"),
+                    text(&keys, "dir"),
+                ]
+                .join(" "),
+            )
+        })
+        .collect();
+    lines.sort();
+    let mut text = String::from(
+        "# GENERATED by infra scripts/forge-state.py signed-push-list from configs/forge/forge-state.json (signed_push): one line `owner/repo scheme mode refs keys-list keys-dir` (lower-case\n\
+         # owner/repo, refs a comma list where `*` globs, `-` where a field does not apply) per repository whose pushes the pre-receive hook signed-push judges: the commits a push\n\
+         # adds to those refs need a valid signature (scheme openpgp: of a key of the repository's own key list; present: a signature exists). mode observe logs and accepts, enforce\n\
+         # refuses. Do not edit; regenerate.\n",
     );
     for line in lines {
         text.push_str(&line);

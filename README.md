@@ -1,5 +1,10 @@
 # cidp
 
+**Source:** cut from infra `scripts/forge-state.py` at `b5e4c2782e` (the declaration format at that cut), plus these four later
+changes of the source, each with its own tests carried over: `moved_from` (`f399cdc425`), its case fix, the placement path of a
+copy rule matched in any letter case (`dc2a74e2bc`), `derived_protection` (`c33ecd0b02`) and `signed_push` (`d3bc3d8f09`).
+Next in line, not ported and not guessed: the `archived` switch (infra topic `archfour`; it is not in the source yet).
+
 <!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
 **Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
 <!-- ccid:security:end -->
@@ -16,16 +21,24 @@ against the live forge. What is not in the table does not exist yet: those modes
 |---|---|
 | `validate` | every rule of the declaration (types, patterns, references, the placement's agreement) |
 | `forbidden-list` | the forge guard's list, byte-equal to the script's |
-| `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics. Not yet: hooks, deploy keys, branch protections, teams, organization secrets, system hooks, OAuth2 applications |
-| `apply` | organizations and repositories: the organization description, create, settings, topics; each write is read back and a write the forge does not show is an error. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. Not yet: the same for hooks, keys, protections, teams, secrets, system hooks and applications |
+| `moved-list` | the guard's list of moved repositories (`moved_from`): one `destination source commit` line each, byte-equal to the script's |
+| `signed-push-list` | the guard's list of the repositories whose pushes must be signed (`signed_push`): one `owner/repo scheme mode refs keys-list keys-dir` line each, byte-equal to the script's |
+| `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics, and the derived correction of an existing branch protection's required status checks (`branch-protection-derived-update`; none is ever created). Not yet: hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks, OAuth2 applications |
+| `apply` | organizations and repositories: the organization description, create, settings, topics, the derived correction of an existing branch protection; each write is read back and a write the forge does not show is an error. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. Not yet: the same for hooks, keys, declared protections, teams, secrets, system hooks and applications |
 | `check`, `--only`, the verdict of `apply --state-dir`, `--rotate-hook-secrets` | not yet |
 
 ```text
 cidp validate                      # in an infra checkout: configs/forge/forge-state.json and placement.json
 cidp forbidden-list
+cidp moved-list
+cidp signed-push-list
 cidp plan --secrets ~/agents/knowledge/secrets [--state-dir DIR]
 cidp apply --secrets ~/agents/knowledge/secrets
 ```
+
+`plan` and `apply` read the rendered workflows of the repositories whose protection they derive (one listing and one read per
+file, cached in `--state-dir` like the CI probe): `--protection-budget N` (default 400) and `--ci-probe-budget N` (default 160)
+limit the requests of one run; what a run does not reach is left to the next.
 
 Exit status: 0 done, 1 the run failed, 2 usage error or a mode not yet ported, 3 drift (`plan`).
 

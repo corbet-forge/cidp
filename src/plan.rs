@@ -2,14 +2,17 @@
 //! organizations and the repositories, read from the forge with GET requests only. Every report line is the one the
 //! script this program replaces writes (`scripts/forge-state.py` `Reconciler.repositories`), in the same order.
 //!
-//! Not yet here (later slices): the repositories' hooks, deploy keys and branch protections, the teams, the
+//! One branch-protection step is here: the derived correction of an EXISTING rule's required status checks.
+//!
+//! Not yet here (later slices): the repositories' hooks, deploy keys and declared branch protections, the teams, the
 //! organization Actions secrets, the system hooks and the OAuth2 applications.
 use crate::declaration::{Declaration, Visibility};
+use crate::derive::rendered_pr_contexts;
 use crate::obj;
 use crate::report::Report;
 use cidf::{
     Admin, Contents, Editor, EntryKind, NewRepository, OrganizationEdit, PageRequest, Probe,
-    RepoId, RepositoryEdit, RepositoryView,
+    RepoId, RepositoryEdit, RepositoryView, StatusChecksEdit,
 };
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,9 @@ pub type Result<T> = std::result::Result<T, Failure>;
 pub const CI_PROBE_BUDGET: u32 = 160;
 /// How long a cached answer is trusted even if the repository's `updated_at` did not move.
 pub const CI_PROBE_TTL: f64 = 6.0 * 3600.0;
+/// Requests per run for reading the rendered workflows of the repositories whose protection is derived (one listing and
+/// one read per workflow file, cached like the CI probe).
+pub const PROTECTION_PROBE_BUDGET: u32 = 400;
 /// A repository "holds code" when its root carries one of these build manifests; one without a `.ci/ccid.toml` runs no
 /// build job (`ci-missing`).
 const CODE_MANIFESTS: [&str; 5] = [
@@ -85,6 +91,23 @@ struct Cached {
     code: Option<bool>,
 }
 
+/// The cached contexts of one repository's rendered workflows (`pr:<id>` in `ci-probes.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedContexts {
+    at: Option<String>,
+    time: f64,
+    contexts: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// An entry of the probe cache: the file holds both kinds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Probed {
+    Contexts(CachedContexts),
+    Ci(Cached),
+}
+
 pub struct Options {
     /// `owner/repo`, lower case: someone else's projects on this forge (their Actions switch is not ours).
     pub contributed: Vec<String>,
@@ -92,6 +115,8 @@ pub struct Options {
     /// Seconds since the Unix epoch.
     pub now: Box<dyn Fn() -> f64 + Send>,
     pub budget: u32,
+    /// Requests for reading rendered workflows in one run.
+    pub protection_budget: u32,
 }
 
 impl Options {
@@ -105,6 +130,7 @@ impl Options {
                     .map_or(0.0, |d| d.as_secs_f64())
             }),
             budget: CI_PROBE_BUDGET,
+            protection_budget: PROTECTION_PROBE_BUDGET,
         }
     }
 }
@@ -121,7 +147,8 @@ pub struct Planner<'a> {
     state_dir: Option<PathBuf>,
     now: Box<dyn Fn() -> f64 + Send>,
     budget: u32,
-    probes: BTreeMap<String, Cached>,
+    protection_budget: u32,
+    probes: BTreeMap<String, Probed>,
     /// True exactly when an editor is held; the report lines carry it.
     apply: bool,
     pub changes: u32,
@@ -184,6 +211,7 @@ impl<'a> Planner<'a> {
             state_dir: options.state_dir,
             now: options.now,
             budget: options.budget,
+            protection_budget: options.protection_budget,
             probes: BTreeMap::new(),
             apply: false,
             changes: 0,
@@ -236,7 +264,7 @@ impl<'a> Planner<'a> {
             .line(&obj! {"repository" => name, "state" => "absent", "refused" => refused});
     }
 
-    fn load_probes(&self) -> BTreeMap<String, Cached> {
+    fn load_probes(&self) -> BTreeMap<String, Probed> {
         self.state_dir
             .as_ref()
             .and_then(|d| std::fs::read_to_string(d.join("ci-probes.json")).ok())
@@ -283,7 +311,7 @@ impl<'a> Planner<'a> {
         budget: u32,
     ) -> Result<Option<CiState>> {
         let key = repo.id.map_or_else(|| name.to_owned(), |id| id.to_string());
-        if let Some(seen) = self.probes.get(&key) {
+        if let Some(Probed::Ci(seen)) = self.probes.get(&key) {
             if let Some(code) = seen.code {
                 if seen.at == repo.updated_at && (self.now)() - seen.time < CI_PROBE_TTL {
                     return Ok(Some(CiState {
@@ -323,13 +351,13 @@ impl<'a> Planner<'a> {
         };
         self.probes.insert(
             key,
-            Cached {
+            Probed::Ci(Cached {
                 at: repo.updated_at.clone(),
                 time: (self.now)(),
                 ccid,
                 workflows,
                 code: Some(code),
-            },
+            }),
         );
         Ok(Some(CiState {
             ccid,
@@ -558,10 +586,147 @@ impl<'a> Planner<'a> {
                 self.topics(name, topics, live)?;
             }
         }
+        self.derived_protections(&repos, &derived)?;
+        self.save_probes();
         self.report.line(
             &obj! {"changes" => self.changes, "drift" => self.drift.len(), "apply" => self.apply},
         );
         Ok((self.changes, self.drift.clone()))
+    }
+
+    /// `(contexts, notes)` of the default branch's rendered workflows, or `None` when this run's budget is used up (the
+    /// next run reads it). Cached by repository id and `updated_at`.
+    fn pr_contexts(
+        &mut self,
+        name: &str,
+        repo: &RepositoryView,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        let key = format!(
+            "pr:{}",
+            repo.id.map_or_else(|| name.to_owned(), |id| id.to_string())
+        );
+        if let Some(Probed::Contexts(seen)) = self.probes.get(&key) {
+            if seen.at == repo.updated_at && (self.now)() - seen.time < CI_PROBE_TTL {
+                return Ok(Some((seen.contexts.clone(), seen.notes.clone())));
+            }
+        }
+        if self.protection_budget < 2 {
+            return Ok(None);
+        }
+        let id = repo_id(name)?;
+        let branch = &repo.default_branch;
+        let files: Vec<String> = match self.admin.contents(&id, ".forgejo/workflows", branch)? {
+            Some(Contents::Dir(entries)) => entries
+                .into_iter()
+                .map(|e| e.name)
+                .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.protection_budget -= 1;
+        if (self.protection_budget as usize) < files.len() {
+            return Ok(None);
+        }
+        self.protection_budget -= u32::try_from(files.len()).unwrap_or(u32::MAX);
+        let mut workflows = Vec::new();
+        for file in files {
+            let path = format!(".forgejo/workflows/{file}");
+            let text = self
+                .admin
+                .file_text(&id, &path, branch)?
+                .ok_or_else(|| Failure(format!("the forge answered 404 for {path} of {name}")))?;
+            workflows.push((file, text));
+        }
+        let (contexts, notes) = rendered_pr_contexts(&workflows);
+        self.probes.insert(
+            key,
+            Probed::Contexts(CachedContexts {
+                at: repo.updated_at.clone(),
+                time: (self.now)(),
+                contexts: contexts.clone(),
+                notes: notes.clone(),
+            }),
+        );
+        Ok(Some((contexts, notes)))
+    }
+
+    /// Derived correction of an EXISTING branch protection: where a first-party repository whose CI is ccid-rendered
+    /// already has a rule on its default branch, the rule's required status contexts are brought to exactly the jobs
+    /// that always report on a pull request. CORRECTIONS only: no rule is created (a protection would end force pushes
+    /// and deletion of main, which nobody gave up) and none is removed; the push fields are never written (the live
+    /// `enable_push` is sent back unchanged); a rule that is a declared gate (a merge or push whitelist, protected
+    /// files) is left alone; a repository that declares `branch_protections` (its complete list wins) or
+    /// `derived_protection: false` is skipped.
+    fn derived_protections(
+        &mut self,
+        repos: &BTreeMap<String, RepositoryView>,
+        derived: &BTreeMap<String, CiState>,
+    ) -> Result<()> {
+        let declared = &self.declaration.repositories;
+        for (name, state) in derived {
+            let entry = declared.get(name);
+            let skipped = entry.is_some_and(|e| {
+                e.branch_protections.is_some() || e.derived_protection == Some(Value::Bool(false))
+            });
+            if !(state.ccid && state.workflows) || skipped {
+                continue;
+            }
+            let Some(repo) = repos.get(name) else {
+                continue;
+            };
+            let Some((contexts, _)) = self.pr_contexts(name, repo)? else {
+                continue;
+            };
+            if contexts.is_empty() {
+                continue;
+            }
+            let id = repo_id(name)?;
+            let branch = repo.default_branch.clone();
+            // no protection is ever CREATED here: a protected branch refuses force pushes and deletion, and nobody gave
+            // that up (the run enforces the jobs itself where there is none)
+            let Some(rule) = self
+                .admin
+                .branch_protections(&id)?
+                .into_iter()
+                .find(|p| p.rule_name == branch)
+            else {
+                continue;
+            };
+            if rule.enable_merge_whitelist
+                || rule.enable_push_whitelist
+                || !rule.protected_file_patterns.is_empty()
+            {
+                continue;
+            }
+            let wanted: std::collections::BTreeSet<&String> = contexts.iter().collect();
+            let live: std::collections::BTreeSet<&String> =
+                rule.status_check_contexts.iter().collect();
+            if rule.enable_status_check == Some(true) && live == wanted {
+                continue;
+            }
+            if let Some(editor) = self.editor {
+                // enable_push carries its LIVE value (the forge ignores some fields of a PATCH without it): the push
+                // setting is sent back unchanged, never changed.
+                editor.edit_status_checks(
+                    &id,
+                    &branch,
+                    &StatusChecksEdit {
+                        enable_push: rule.enable_push,
+                        enable_status_check: true,
+                        status_check_contexts: contexts.clone(),
+                    },
+                )?;
+            }
+            let mut was = rule.status_check_contexts.clone();
+            was.sort();
+            self.change(obj! {
+                "repository" => name, "change" => "branch-protection-derived-update", "rule" => branch,
+                "push" => "untouched",
+                "was" => obj! {"enable_status_check" => rule.enable_status_check, "status_check_contexts" => was},
+                "to" => obj! {"enable_status_check" => true, "status_check_contexts" => contexts}
+            });
+        }
+        Ok(())
     }
 
     /// The edit of the organization's description: its live fields are read and sent back (the forge sets them from the

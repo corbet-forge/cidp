@@ -62,6 +62,18 @@ impl Repo {
         self.forbidden_commits.as_deref().unwrap_or_default()
     }
 
+    /// The `(source, commit)` pairs of `moved_from`, as written. Meaningful after `validate` (a malformed entry is
+    /// skipped here; `validate` refuses it).
+    pub fn moved(&self) -> Vec<(&str, &str)> {
+        self.moved_from
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m.get("repo")?.as_str()?, m.get("at")?.as_str()?)))
+            .collect()
+    }
+
     /// The declared setting `key`, if any.
     pub fn setting(&self, key: &str) -> Option<&Value> {
         self.settings.as_ref().and_then(|s| s.get(key))
@@ -109,6 +121,17 @@ pub struct Repo {
     pub create: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     pub forbidden_commits: Option<Vec<String>>,
+    /// The declared repositories this one was moved from with their history: a list of `{"repo", "at"}`. Kept as the
+    /// value that was written: the shape is checked by `validate` in the words of the script this program replaces
+    /// (see [`Repo::moved`] for the checked list).
+    #[serde(default, deserialize_with = "present")]
+    pub moved_from: Option<Value>,
+    /// The refusal of an unsigned push (`scheme`, `mode`, `refs`, `keys`); the shape is checked by `validate`.
+    #[serde(default, deserialize_with = "present")]
+    pub signed_push: Option<Value>,
+    /// Only `false` is valid: the opt-out of the derived correction of the branch protection.
+    #[serde(default, deserialize_with = "present")]
+    pub derived_protection: Option<Value>,
     /// In the order of the file; the allowed keys and their types are checked by `validate`.
     #[serde(default, deserialize_with = "present")]
     pub settings: Option<IndexMap<String, Value>>,
@@ -215,6 +238,14 @@ pub struct Placement {
 pub struct Placed {
     pub path: String,
     pub private: bool,
+    /// The copies of the repository; only the provider of each is read.
+    #[serde(default)]
+    pub destinations: Vec<Destination>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Destination {
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

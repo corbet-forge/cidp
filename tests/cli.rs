@@ -42,9 +42,11 @@ fn what_is_not_ported_answers_exit_2_before_anything_else() {
 }
 
 #[test]
-fn validate_and_the_forbidden_list_need_no_forge() {
+fn validate_and_the_lists_need_no_forge() {
     let (code, _) = run(&["validate"]);
     assert_eq!(code, 0);
-    let (code, _) = run(&["forbidden-list"]);
-    assert_eq!(code, 0);
+    for mode in ["forbidden-list", "moved-list", "signed-push-list"] {
+        let (code, _) = run(&[mode]);
+        assert_eq!(code, 0, "{mode}");
+    }
 }
