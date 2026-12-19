@@ -4,9 +4,10 @@ project = "cidp"
 [render]
 render_schema = 3
 
-# Formatting, Clippy with warnings denied and the unit tests (against `cidf::testing::FakeForgejo`: no network).
+# Formatting, Clippy with warnings denied and the unit tests of every member of the workspace (against `cidf::testing::FakeForgejo`: no network).
 [checks.test]
 kind = "cargo"
+workspace = true
 
 [jobs.verify]
 scheduler = "forgejo"

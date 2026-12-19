@@ -35,6 +35,20 @@ Visibility is compared and reported, never written: the typed bodies of the writ
 the apply transport refuses any write other than a repository's creation whose JSON body carries `private`, `visibility`,
 `internal` or `is_private`.
 
+## Placement tools
+
+The member `placement` (binary `cidp-placement`) keeps the placement file (`configs/forge/placement.json`) true to what
+happened on the outside forges. It is a port of `tools/placement-apply-transfers.py` and `tools/placement-record-ids.py`
+of the infra repository; the file is written byte for byte as those wrote it.
+
+| Command | What |
+|---|---|
+| `cidp-placement apply-transfers --placement FILE [--check] REPORT\|-` | records the finished moves of a bridge report (an object with `repositories` or `rows`, a list of rows, or a log with one JSON object per line) in the destination that matches; exit 2 when no or several destinations match; `--check` writes nothing and exits 1 when the file is stale |
+| `cidp-placement record-ids --placement FILE [--forget-missing] [--check] [--gitlab-base URL] [--bitbucket-base URL]` | records the live GitLab project and group ids and the Bitbucket uuids and project keys of the declared destinations (tokens `CFRG_GITLAB_TOKEN`, `CFRG_BITBUCKET_TOKEN`); `--forget-missing` nulls the id of a Bitbucket repository that is gone |
+
+`--placement` has no default: the caller names the file. `pyjson` (Python's JSON text) is taken from the library letter
+`cidl` as a git dependency on a published revision.
+
 ## Build
 
 `cidf` is a git dependency on a published revision (`Cargo.toml`); to build against a local cidf checkout, add a

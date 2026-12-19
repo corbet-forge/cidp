@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["forge", "forgejo", "declarative", "reconcile"]
 categories = ["command-line-utilities", "development-tools"]
 
+[workspace]
+members = ["placement"]
+
 [[bin]]
 name = "cidp"
 path = "src/main.rs"

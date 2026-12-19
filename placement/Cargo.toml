@@ -1,0 +1,34 @@
+[package]
+name = "cidp-placement"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+repository = "https://git.corbet.ch/corbet-forge/cidp"
+publish = false
+description = "Record the finished moves of a forge bridge and the live identities of its mirror destinations in a placement file"
+
+[lib]
+name = "placement"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cidp-placement"
+path = "src/main.rs"
+
+[dependencies]
+pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7" }
+serde_json = { version = "1", features = ["preserve_order"] }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "922ffd46e0d2f62f163602e976d98b1b875b9299" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
