@@ -152,7 +152,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?rev=1afb9ade0b91ccd01302ac51d78d5765f12cb9df#1afb9ade0b91ccd01302ac51d78d5765f12cb9df"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?rev=a07a7c50dcd939c7e4419ec1281571e004474f2b#a07a7c50dcd939c7e4419ec1281571e004474f2b"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",

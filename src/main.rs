@@ -20,6 +20,8 @@ mod validate;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_archived;
+#[cfg(test)]
 mod tests_guards;
 #[cfg(test)]
 mod tests_protection;
@@ -269,5 +271,34 @@ fn exit_of(result: plan::Result<(u32, Vec<plan::Drift>)>) -> ExitCode {
         Ok((_, drift)) if drift.is_empty() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(DRIFT_EXIT),
         Err(e) => fail(e),
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    /// The exit convention of the run, as the script this program replaces has it: 0 healthy, 3 drift, 1 anything else
+    /// (a failure of the forge or of the declaration).
+    #[test]
+    fn healthy_is_0_drift_is_3_and_any_failure_is_1() {
+        let drift = plan::Drift {
+            kind: "visibility".into(),
+            fields: serde_json::Map::new(),
+        };
+        let code = |r| format!("{:?}", exit_of(r));
+        assert_eq!(code(Ok((7, vec![]))), format!("{:?}", ExitCode::SUCCESS));
+        assert_eq!(
+            code(Ok((0, vec![drift.clone()]))),
+            format!("{:?}", ExitCode::from(3))
+        );
+        assert_eq!(
+            code(Ok((7, vec![drift]))),
+            format!("{:?}", ExitCode::from(3))
+        );
+        assert_eq!(
+            code(Err(plan::Failure("the forge answered 500".into()))),
+            format!("{:?}", ExitCode::from(1))
+        );
     }
 }

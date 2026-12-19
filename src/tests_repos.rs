@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 const VISIBILITY_KEYS: [&str; 4] = ["private", "visibility", "internal", "is_private"];
 
-fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
+pub(crate) fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
     let forge = || Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
     (
         administer(forge(), fake.clone(), None),
@@ -25,7 +25,7 @@ fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
     )
 }
 
-fn apply_with(decl: &Value, admin: &Admin, editor: &Editor, options: Options) -> Plan {
+pub(crate) fn apply_with(decl: &Value, admin: &Admin, editor: &Editor, options: Options) -> Plan {
     let out = Buf::default();
     let d = parse(decl).unwrap();
     validate(&d, None).unwrap();

@@ -50,3 +50,12 @@ fn validate_and_the_lists_need_no_forge() {
         assert_eq!(code, 0, "{mode}");
     }
 }
+
+/// A run that fails (here: no token) exits 1, never 2 (not ported) or 3 (drift).
+#[test]
+fn a_failed_run_exits_1() {
+    for args in [&["plan"][..], &["apply"]] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, 1, "{args:?}: {stderr}");
+    }
+}

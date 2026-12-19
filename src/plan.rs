@@ -182,6 +182,7 @@ fn live_setting(view: &RepositoryView, key: &str) -> Option<Value> {
         "has_releases" => flag(view.has_releases),
         "has_packages" => flag(view.has_packages),
         "has_actions" => flag(view.has_actions),
+        "archived" => flag(Some(view.archived)),
         "default_branch" => {
             (!view.default_branch.is_empty()).then(|| Value::String(view.default_branch.clone()))
         }
@@ -581,9 +582,31 @@ impl<'a> Planner<'a> {
                     .entry("has_actions".to_owned())
                     .or_insert(Value::Bool(state.ccid));
             }
+            // `archived`: a repository declared archived is made read-only LAST (after its topics — and, once ported,
+            // its hooks, deploy keys and branch protections — are right), and once it is archived on the forge its
+            // other state is left alone: Forgejo answers HTTP 423 to every write on an archived repository, so a
+            // reconcile that kept writing would fail on it every run. Declared `archived: false` lifts the archive
+            // FIRST, so the rest can be written again. The final `{archived: true}` step is compared with the live
+            // view of the search listing, stale on purpose, like the script this program replaces.
+            let archived = wanted.shift_remove("archived").and_then(|v| v.as_bool());
+            if archived == Some(false) {
+                let lift: IndexMap<String, Value> =
+                    IndexMap::from([("archived".to_owned(), Value::Bool(false))]);
+                self.settings(name, &lift, live)?;
+            }
+            let frozen = archived == Some(true) && live.archived;
             self.settings(name, &wanted, live)?;
-            if let Some(topics) = &entry.topics {
-                self.topics(name, topics, live)?;
+            if !frozen {
+                if let Some(topics) = &entry.topics {
+                    self.topics(name, topics, live)?;
+                }
+                // hooks, deploy keys and declared branch protections are not ported yet: they go here, between the
+                // topics and the archive, once they are.
+            }
+            if archived == Some(true) {
+                let archive: IndexMap<String, Value> =
+                    IndexMap::from([("archived".to_owned(), Value::Bool(true))]);
+                self.settings(name, &archive, live)?;
             }
         }
         self.derived_protections(&repos, &derived)?;
@@ -665,8 +688,12 @@ impl<'a> Planner<'a> {
         let declared = &self.declaration.repositories;
         for (name, state) in derived {
             let entry = declared.get(name);
+            // A repository declared archived is archived by the end of the run's writes, and the forge answers 423 to a
+            // protection write on an archived repository: it is left out even while it is not archived yet.
             let skipped = entry.is_some_and(|e| {
-                e.branch_protections.is_some() || e.derived_protection == Some(Value::Bool(false))
+                e.branch_protections.is_some()
+                    || e.derived_protection == Some(Value::Bool(false))
+                    || e.setting("archived") == Some(&Value::Bool(true))
             });
             if !(state.ccid && state.workflows) || skipped {
                 continue;

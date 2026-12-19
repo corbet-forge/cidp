@@ -1,9 +1,9 @@
 # cidp
 
-**Source:** cut from infra `scripts/forge-state.py` at `b5e4c2782e` (the declaration format at that cut), plus these four later
+**Source:** cut from infra `scripts/forge-state.py` at `b5e4c2782e` (the declaration format at that cut), plus these later
 changes of the source, each with its own tests carried over: `moved_from` (`f399cdc425`), its case fix, the placement path of a
-copy rule matched in any letter case (`dc2a74e2bc`), `derived_protection` (`c33ecd0b02`) and `signed_push` (`d3bc3d8f09`).
-Next in line, not ported and not guessed: the `archived` switch (infra topic `archfour`; it is not in the source yet).
+copy rule matched in any letter case (`dc2a74e2bc`), `derived_protection` (`c33ecd0b02`), `signed_push` (`d3bc3d8f09`) and the
+`archived` setting (`e61d63021c`).
 
 <!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
 **Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
@@ -19,12 +19,12 @@ against the live forge. What is not in the table does not exist yet: those modes
 
 | Mode | State |
 |---|---|
-| `validate` | every rule of the declaration (types, patterns, references, the placement's agreement) |
+| `validate` | every rule of the declaration (types, patterns, references, the placement's agreement); `archived` is a setting (a boolean) and is applied last |
 | `forbidden-list` | the forge guard's list, byte-equal to the script's |
 | `moved-list` | the guard's list of moved repositories (`moved_from`): one `destination source commit` line each, byte-equal to the script's |
 | `signed-push-list` | the guard's list of the repositories whose pushes must be signed (`signed_push`): one `owner/repo scheme mode refs keys-list keys-dir` line each, byte-equal to the script's |
-| `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics, and the derived correction of an existing branch protection's required status checks (`branch-protection-derived-update`; none is ever created). Not yet: hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks, OAuth2 applications |
-| `apply` | organizations and repositories: the organization description, create, settings, topics, the derived correction of an existing branch protection; each write is read back and a write the forge does not show is an error. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. Not yet: the same for hooks, keys, declared protections, teams, secrets, system hooks and applications |
+| `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics, and the derived correction of an existing branch protection's required status checks (`branch-protection-derived-update`; none is ever created). `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is; one declared archived is also left out of the derived protection correction in the run that archives it, which the script is not: the forge answers 423 there). Not yet: hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks, OAuth2 applications |
+| `apply` | organizations and repositories: the organization description, create, settings, topics, the derived correction of an existing branch protection; each write is read back and a write the forge does not show is an error. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is). Not yet: the same for hooks, keys, declared protections, teams, secrets, system hooks and applications |
 | `check`, `--only`, the verdict of `apply --state-dir`, `--rotate-hook-secrets` | not yet |
 
 ```text

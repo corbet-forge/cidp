@@ -20,7 +20,7 @@ macro_rules! pattern {
     }};
 }
 
-const SETTINGS_BOOL: [&str; 7] = [
+const SETTINGS_BOOL: [&str; 8] = [
     "has_wiki",
     "has_issues",
     "has_pull_requests",
@@ -28,6 +28,7 @@ const SETTINGS_BOOL: [&str; 7] = [
     "has_releases",
     "has_packages",
     "has_actions",
+    "archived",
 ];
 const SETTINGS_STR: [&str; 3] = ["default_branch", "description", "website"];
 
