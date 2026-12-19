@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 # cidf at a published revision, the way cfrg takes it (a registry release replaces the rev later).
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "a07a7c50dcd939c7e4419ec1281571e004474f2b" }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "667e4388d7170018e00cc9e3a2fab6ae63179c54" }
 clap = { version = "4.5", features = ["derive", "env"] }
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
@@ -31,7 +31,7 @@ sha2 = "0.11"
 sha2 = "0.11"
 
 [dev-dependencies]
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "a07a7c50dcd939c7e4419ec1281571e004474f2b", features = ["testing"] }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "667e4388d7170018e00cc9e3a2fab6ae63179c54", features = ["testing"] }
 tempfile = "3"
 
 [lints.rust]

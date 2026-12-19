@@ -2,8 +2,10 @@
 //!
 //! * `validate`: the declaration alone (with the placement: its agreement with it).
 //! * `plan`: GET only; one JSON line per change and per drift, then a summary; exit 3 on drift.
-//! * `apply`: the plan's changes for organizations and repositories, each read back (the rest, and the verdict of
-//!   `--state-dir`, not yet); `check`: not yet ported.
+//! * `apply`: the plan's changes (organizations, system hooks, OAuth2 applications, repositories with their hooks, deploy
+//!   keys and branch protections, teams, organization secrets), each read back; with `--state-dir`, the verdict mode:
+//!   the run's verdict is published in the state directory and the exit status is 0 in every case.
+//! * `check`: the ccid gate: declaration, ccid policy and live visibility agree on every location.
 //! * `forbidden-list`: the forge guard's list, one `owner/repo commit` line per forbidden commit.
 //! * `moved-list`: the guard's list of moved repositories, one `destination source commit` line per `moved_from`.
 //! * `signed-push-list`: the guard's list, one `owner/repo scheme mode refs keys-list keys-dir` line per `signed_push`.
@@ -13,16 +15,21 @@
 //! walk is a full walk, exactly as before. Reads run concurrently behind one adaptive gate (no fixed pace);
 //! writes stay serial and are never retried by the transport.
 //!
-//! Exit status: 0 done; 1 the run failed; 2 a usage error or a mode not yet ported; 3 drift.
+//! Exit status: 0 done; 1 the run failed; 2 a usage error; 3 drift.
 mod adaptive;
+mod check;
 mod declaration;
 mod derive;
+mod global_objects;
 mod guard;
+mod objects;
 mod observe;
+mod org_objects;
 mod plan;
 mod report;
 mod secrets;
 mod validate;
+mod verdict;
 mod walk;
 
 #[cfg(test)]
@@ -30,7 +37,15 @@ mod tests;
 #[cfg(test)]
 mod tests_archived;
 #[cfg(test)]
+mod tests_global;
+#[cfg(test)]
 mod tests_guards;
+#[cfg(test)]
+mod tests_objects;
+#[cfg(test)]
+mod tests_only;
+#[cfg(test)]
+mod tests_org;
 #[cfg(test)]
 mod tests_protection;
 #[cfg(test)]
@@ -57,7 +72,7 @@ enum Mode {
     Plan,
     /// The plan's changes through the API, each read back (organizations and repositories only so far)
     Apply,
-    /// The ccid gate: declaration, ccid policy and live visibility agree on every location (not yet ported)
+    /// The ccid gate: declaration, ccid policy and live visibility agree on every location
     Check,
     /// The forge guard's list: one `owner/repo commit` line per declared forbidden commit
     ForbiddenList,
@@ -127,17 +142,22 @@ fn fail(error: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(1)
 }
 
-fn not_yet(what: &str, slice: &str) -> ExitCode {
-    eprintln!("cidp: {what} is not yet ported ({slice}); use scripts/forge-state.py for it");
-    ExitCode::from(2)
-}
-
 fn read(path: &std::path::Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // `--only` names a repository, and only for plan and apply: a shape
+    // that is no `owner/repo` is a usage error (exit 2).
+    if !cli.only.is_empty() {
+        for name in &cli.only {
+            if !plan::only_name_ok(name) {
+                eprintln!("cidp: Invalid --only name (owner/repo): {name}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let declaration_path = cli
         .declaration
         .clone()
@@ -194,15 +214,22 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Mode::Apply => {
-            if cli.state_dir.is_some() {
-                // with a state directory apply is a unit that always exits 0 and publishes a verdict
-                return not_yet("apply with --state-dir (the verdict)", "slice 7");
-            }
-            if !cli.only.is_empty() {
-                return not_yet("--only", "slice 7");
-            }
-            if cli.rotate_hook_secrets {
-                return not_yet("--rotate-hook-secrets", "slice 4");
+            // `--state-dir` is not consulted with `--only`: the verdict of a one-repository reconciliation would
+            // stand for the whole forge, so a restricted run is a plain apply and exits with the script's code.
+            if let (Some(directory), true) = (&cli.state_dir, cli.only.is_empty()) {
+                // the verdict mode: the unit that calls it must never be failed by the run (exit 0 in every case)
+                verdict::advisory_apply(
+                    directory.clone(),
+                    prepared(
+                        &cli,
+                        &declaration,
+                        &declaration_text,
+                        &placement,
+                        &placement_text,
+                        directory.clone(),
+                    ),
+                );
+                return ExitCode::SUCCESS;
             }
             apply_mode(
                 &cli,
@@ -212,19 +239,14 @@ fn main() -> ExitCode {
                 &placement_text,
             )
         }
-        Mode::Check => not_yet("check", "slice 7"),
-        Mode::Plan => {
-            if !cli.only.is_empty() {
-                return not_yet("--only", "slice 7");
-            }
-            plan_mode(
-                &cli,
-                &declaration,
-                &placement,
-                &declaration_text,
-                &placement_text,
-            )
-        }
+        Mode::Check => check_mode(&cli, &declaration),
+        Mode::Plan => plan_mode(
+            &cli,
+            &declaration,
+            &placement,
+            &declaration_text,
+            &placement_text,
+        ),
     }
 }
 
@@ -247,10 +269,6 @@ fn client(cli: &Cli) -> Result<(Transport, cidf::Forge, cidf::Token), String> {
     Ok((Arc::new(adaptive::Adaptive::new(inner)), forge, token))
 }
 
-const NOT_YET: &str =
-    "hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks and OAuth2 \
-     applications are not yet ported";
-
 fn plan_mode(
     cli: &Cli,
     declaration: &Declaration,
@@ -269,10 +287,15 @@ fn plan_mode(
         Arc::new(cidf::http::ReadOnly(gate.clone())),
         Some(token.clone()),
     );
-    eprintln!(
-        "cidp: this plan covers the organizations and the repositories (settings, topics, CI, visibility, history, the derived correction of existing branch protections); {NOT_YET}"
+    let mut options = options(
+        cli,
+        if cli.only.is_empty() {
+            cli.state_dir.clone()
+        } else {
+            None
+        },
+        placement,
     );
-    let mut options = options(cli, cli.state_dir.clone(), placement);
     options.declaration_text = Some(declaration_text.to_owned());
     options.placement_text = Some(placement_text.to_owned());
     let admin_maker: Arc<dyn Fn() -> cidf::Admin + Send + Sync> = {
@@ -309,9 +332,6 @@ fn apply_mode(
     let http: Arc<dyn cidf::http::Http> = Arc::new(guard::NoVisibilityWrite(gate.clone()));
     let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
     let editor = cidf::editor(forge.clone(), http, Some(token.clone()));
-    eprintln!(
-        "cidp: this apply covers the organizations and the repositories (description, create, settings, topics, the derived correction of existing branch protections); {NOT_YET}"
-    );
     let mut options = options(cli, None, placement);
     options.declaration_text = Some(declaration_text.to_owned());
     options.placement_text = Some(placement_text.to_owned());
@@ -338,6 +358,31 @@ fn apply_mode(
     exit_of(planner.run())
 }
 
+/// What the verdict run needs, ready to move to its worker thread: the declaration (cloned, so the worker owns it),
+/// the forge and its one adaptive transport and token, and the options — whose state directory is the verdict's, so
+/// the planner's probe cache is read and written there as the script does (the digests file stays its own file). A
+/// preparation that fails (no token) is the run's failure: the verdict is `failing`, still exit 0.
+fn prepared(
+    cli: &Cli,
+    declaration: &Declaration,
+    declaration_text: &str,
+    placement: &Placement,
+    placement_text: &str,
+    state_dir: PathBuf,
+) -> Result<verdict::Prepared, String> {
+    let (gate, forge, token) = client(cli)?;
+    let mut options = options(cli, Some(state_dir), placement);
+    options.declaration_text = Some(declaration_text.to_owned());
+    options.placement_text = Some(placement_text.to_owned());
+    Ok(verdict::Prepared {
+        declaration: declaration.clone(),
+        forge,
+        gate,
+        token,
+        options,
+    })
+}
+
 /// The options of a run: the contributed projects of the placement, the state directory and the two request budgets.
 fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan::Options {
     let mut options = plan::Options::new(&placement.contributed_paths(), state_dir);
@@ -351,7 +396,65 @@ fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan
         &cli.secrets,
     )));
     options.rotate = cli.rotate_hook_secrets;
+    if !cli.only.is_empty() {
+        options.only = Some(cli.only.iter().cloned().collect());
+    }
     options
+}
+
+/// The `check` gate: never the walk, one read per location. Forgejo through the administering client (read-only
+/// transport), the other forges through the plain HTTP client of cidf (no redirects, the script's user agent);
+/// GitLab anonymously and by the repository key when `--ssh-dir` is given, otherwise through its API with a token;
+/// Bitbucket through its API with the repository token.
+fn check_mode(cli: &Cli, declaration: &Declaration) -> ExitCode {
+    let Some(settings) = &cli.settings else {
+        return fail("check needs --settings FILE (the ccid policy selection)");
+    };
+    let text = match read(settings) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    let selections: Vec<check::Selection> = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            return fail(format!(
+                "The settings {} cannot be read: {e}",
+                settings.display()
+            ))
+        }
+    };
+    let (gate, forge, token) = match client(cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let admin = cidf::administer(
+        forge,
+        Arc::new(cidf::http::ReadOnly(gate.clone())),
+        Some(token),
+    );
+    let http = cidf::http::Client::with(cidf::http::Settings {
+        user_agent: "corbet-forge-state/1".to_owned(),
+        timeout: Duration::from_secs(60),
+        redirects: cidf::http::Redirects::None,
+        https_only: true,
+        ..cidf::http::Settings::default()
+    });
+    let tokens = check::FileTokens::new(&cli.secrets, cli.token_dir.as_deref());
+    match check::check(
+        declaration,
+        &admin,
+        &http,
+        &tokens,
+        &check::GitLsRemote,
+        &selections,
+        cli.ssh_dir.as_deref(),
+    ) {
+        Ok((verified, absent)) => {
+            println!("{}", check::line(verified, &absent));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
 }
 
 fn exit_of(result: plan::Result<(u32, Vec<plan::Drift>)>) -> ExitCode {

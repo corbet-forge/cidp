@@ -2,10 +2,10 @@
 //! organizations and the repositories, read from the forge with GET requests only. Every report line is the one the
 //! script this program replaces writes (`scripts/forge-state.py` `Reconciler.repositories`), in the same order.
 //!
-//! One branch-protection step is here: the derived correction of an EXISTING rule's required status checks.
-//!
-//! Not yet here (later slices): the repositories' hooks, deploy keys and declared branch protections, the teams, the
-//! organization Actions secrets, the system hooks and the OAuth2 applications.
+//! One branch-protection step is here: the derived correction of an EXISTING rule's required status checks. The
+//! declared set of a repository's branch protections is reconciled by `objects.rs`, after its topics.
+//! The teams and the organization Actions secrets are `org_objects.rs`; the system hooks and the OAuth2 applications are
+//! `global_objects.rs`, run before the repositories.
 use crate::declaration::{Declaration, Visibility};
 use crate::obj;
 use crate::report::Report;
@@ -53,7 +53,7 @@ impl std::fmt::Display for Failure {
 
 impl Failure {
     /// A write the forge answered and then did not show when read back.
-    fn not_converged(what: &str, name: &str) -> Self {
+    pub(crate) fn not_converged(what: &str, name: &str) -> Self {
         Failure(format!("{what} did not converge: {name}"))
     }
 }
@@ -129,6 +129,24 @@ pub(crate) enum Probed {
     Ci(Cached),
 }
 
+/// `--only` name: `owner/repo`, each component like a declaration's name.
+///
+/// The shape of `validate`'s "Invalid repository name" rule, reused for the
+/// command line.
+pub fn only_name_ok(text: &str) -> bool {
+    fn name_ok(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+    }
+    let mut parts = text.splitn(2, '/');
+    match (parts.next(), parts.next()) {
+        (Some(owner), Some(repo)) => parts.next().is_none() && name_ok(owner) && name_ok(repo),
+        _ => false,
+    }
+}
+
 pub struct Options {
     /// `owner/repo`, lower case: someone else's projects on this forge (their Actions switch is not ours).
     pub contributed: Vec<String>,
@@ -143,10 +161,7 @@ pub struct Options {
     /// `--full`: ignore the stored digests (new ones are still written).
     pub full_walk: bool,
     /// The hook and Actions-secret values (`--secret-dir`, sops) and whether a rotation sends them again.
-    #[allow(dead_code)]
-    // read by the slices that port hooks, system hooks and organization secrets
     pub secrets: Option<std::sync::Arc<crate::secrets::Secrets>>,
-    #[allow(dead_code)]
     pub rotate: bool,
     /// The declaration file's text and the placement file's bytes, for the
     /// digest's `global` and `declared` parts (parsed once more in
@@ -160,6 +175,10 @@ pub struct Options {
     /// selected repositories run through `observe_all` over this gate;
     /// when unset the serial path reads them (the walk-off behaviour).
     pub observe_concurrently: bool,
+    /// `--only`: reconcile only these `owner/repo` (matched by name, any case);
+    /// `None` is a full run. With it set, the organization steps, the probe
+    /// cache and the digests are neither consulted nor written.
+    pub only: Option<HashSet<String>>,
 }
 
 impl Options {
@@ -182,6 +201,7 @@ impl Options {
             placement_text: None,
             source: None,
             observe_concurrently: false,
+            only: None,
         }
     }
 }
@@ -190,10 +210,10 @@ impl Options {
 /// nothing to write with. One built with [`Planner::with_editor`] (apply mode, built on purpose) writes what the plan
 /// reports, each write read back.
 pub struct Planner<'a> {
-    declaration: &'a Declaration,
-    admin: &'a Admin,
-    editor: Option<&'a Editor>,
-    report: Report,
+    pub(crate) declaration: &'a Declaration,
+    pub(crate) admin: &'a Admin,
+    pub(crate) editor: Option<&'a Editor>,
+    pub(crate) report: Report,
     contributed: HashSet<String>,
     state_dir: Option<PathBuf>,
     now: Box<dyn Fn() -> f64 + Send>,
@@ -212,11 +232,13 @@ pub struct Planner<'a> {
     /// concurrent observer, or left empty on the serial path).
     observed: BTreeMap<String, crate::observe::Observed>,
     /// Repositories this run wrote to (apply), for the read-back digests.
-    written: HashSet<String>,
+    pub(crate) written: HashSet<String>,
     /// Repositories a change line was reported for in this run.
     changed_repos: HashSet<String>,
     /// Repositories this run's budgets did not reach: not recorded.
     budget_stopped: HashSet<String>,
+    /// `--only`: the named repositories (lower case); `None` is a full run.
+    only: Option<HashSet<String>>,
     /// The adaptive gate of this run's transport, when the run was built
     /// on one (used by the concurrent observer's dispatcher).
     gate: Option<Arc<crate::adaptive::Adaptive<Arc<dyn cidf::http::Http>>>>,
@@ -224,9 +246,19 @@ pub struct Planner<'a> {
     /// workers (each worker reads through one).
     admin_maker: Option<Arc<dyn Fn() -> Admin + Send + Sync>>,
     /// True exactly when an editor is held; the report lines carry it.
-    apply: bool,
+    pub(crate) apply: bool,
+    /// The hook and Actions-secret values, when the run carries them.
+    pub(crate) secrets: Option<Arc<crate::secrets::Secrets>>,
+    /// Whether a secret that already exists is written again (`--rotate-hook-secrets`).
+    pub(crate) rotate: bool,
     pub changes: u32,
     pub drift: Vec<Drift>,
+}
+
+pub(crate) fn all_pages<T>(
+    mut fetch: impl FnMut(PageRequest) -> cidf::Result<cidf::Page<T>>,
+) -> Result<Vec<T>> {
+    all(&mut fetch)
 }
 
 fn all<T>(mut fetch: impl FnMut(PageRequest) -> cidf::Result<cidf::Page<T>>) -> Result<Vec<T>> {
@@ -240,7 +272,7 @@ fn all<T>(mut fetch: impl FnMut(PageRequest) -> cidf::Result<cidf::Page<T>>) -> 
     Ok(items)
 }
 
-fn repo_id(name: &str) -> Result<RepoId> {
+pub(crate) fn repo_id(name: &str) -> Result<RepoId> {
     RepoId::parse(name).map_err(|e| Failure(e.to_string()))
 }
 
@@ -299,6 +331,9 @@ impl<'a> Planner<'a> {
             source: options.source.unwrap_or_else(crate::walk::source),
             walk_inputs: std::sync::OnceLock::new(),
             observe_concurrently: options.observe_concurrently,
+            only: options
+                .only
+                .map(|set| set.into_iter().map(|n| n.to_lowercase()).collect()),
             probes: BTreeMap::new(),
             observed: BTreeMap::new(),
             written: HashSet::new(),
@@ -307,6 +342,8 @@ impl<'a> Planner<'a> {
             gate: None,
             admin_maker: None,
             apply: false,
+            secrets: options.secrets.clone(),
+            rotate: options.rotate,
             changes: 0,
             drift: Vec::new(),
         };
@@ -343,12 +380,17 @@ impl<'a> Planner<'a> {
         planner
     }
 
-    fn change(&mut self, mut fields: Map<String, Value>) {
+    pub(crate) fn change(&mut self, mut fields: Map<String, Value>) {
         self.changes += 1;
         if let Some(repo) = fields.get("repository").and_then(Value::as_str) {
             self.changed_repos.insert(repo.to_owned());
         }
         fields.insert("applied".into(), json!(self.apply));
+        self.report.line(&fields);
+    }
+
+    /// One change line of the global steps, already carrying `applied` (they count it themselves).
+    fn record_global(&mut self, fields: Map<String, Value>) {
         self.report.line(&fields);
     }
 
@@ -375,10 +417,34 @@ impl<'a> Planner<'a> {
             .line(&obj! {"repository" => name, "state" => "absent", "refused" => refused});
     }
 
+    /// `--only`: is `name` one of the named repositories (any case)?
+    fn only_named(&self, name: &str) -> bool {
+        match &self.only {
+            None => true,
+            Some(set) => set.contains(&name.to_lowercase()),
+        }
+    }
+
     /// The walk is on when a digests file is named. Without it (or with
-    /// `--full` and no file) the run is today's full walk.
+    /// `--full` and no file) the run is today's full walk. With `--only`
+    /// no digests are read or written, so the walk is off.
     pub(crate) fn walk_on(&self) -> bool {
-        self.digests_path.is_some()
+        self.only.is_none() && self.digests_path.is_some()
+    }
+
+    /// `--only`: is `owner` the owner of a named repository? A named
+    /// repository's owner counts as ours for the CI derivation, so the
+    /// fresh probe runs.
+    fn only_owner(&self, owner: &str) -> bool {
+        match &self.only {
+            None => false,
+            Some(set) => self
+                .declaration
+                .repositories
+                .keys()
+                .filter(|n| set.contains(&n.to_lowercase()))
+                .any(|n| n.split('/').next().unwrap_or_default() == owner),
+        }
     }
 
     fn digest_of(&self, name: &str, view: &RepositoryView) -> String {
@@ -422,7 +488,11 @@ impl<'a> Planner<'a> {
         repos: &BTreeMap<String, RepositoryView>,
     ) -> Result<(HashSet<String>, BTreeMap<String, crate::walk::StoredEntry>)> {
         if !self.walk_on() {
-            let selected: HashSet<String> = repos.keys().cloned().collect();
+            let selected: HashSet<String> = repos
+                .keys()
+                .filter(|n| self.only_named(n))
+                .cloned()
+                .collect();
             if self.observe_concurrently {
                 self.observe_selected(repos, &selected)?;
             }
@@ -521,7 +591,8 @@ impl<'a> Planner<'a> {
             // admitted (it is not observed, not reconciled for what needed
             // the reads, and not recorded).
             let key = repo.id.map_or_else(|| name.clone(), |id| id.to_string());
-            let cached = matches!(self.probes.get(&key), Some(Probed::Ci(seen)) if seen.code.is_some() && seen.at == repo.updated_at && (self.now)() - seen.time < CI_PROBE_TTL);
+            let cached = self.only.is_none()
+                && matches!(self.probes.get(&key), Some(Probed::Ci(seen)) if seen.code.is_some() && seen.at == repo.updated_at && (self.now)() - seen.time < CI_PROBE_TTL);
             if probe_ci && !cached && ci_left < 2 {
                 self.budget_stopped.insert(name.clone());
                 continue;
@@ -539,7 +610,11 @@ impl<'a> Planner<'a> {
                 ci_budget: self.budget,
                 protection_budget: self.protection_budget,
                 now: (self.now)(),
-                probes_snapshot: self.probes.clone(),
+                probes_snapshot: if self.only.is_some() {
+                    BTreeMap::new()
+                } else {
+                    self.probes.clone()
+                },
             });
         }
         let observed = crate::observe::observe_all(
@@ -597,6 +672,9 @@ impl<'a> Planner<'a> {
         stored: &BTreeMap<String, crate::walk::StoredEntry>,
         _derived: &BTreeMap<String, CiState>,
     ) -> Result<()> {
+        if self.only.is_some() {
+            return Ok(());
+        }
         let Some(path) = self.digests_path.clone() else {
             return Ok(());
         };
@@ -670,6 +748,9 @@ impl<'a> Planner<'a> {
     }
 
     fn load_probes(&self) -> BTreeMap<String, Probed> {
+        if self.only.is_some() {
+            return BTreeMap::new();
+        }
         self.state_dir
             .as_ref()
             .and_then(|d| std::fs::read_to_string(d.join("ci-probes.json")).ok())
@@ -678,6 +759,9 @@ impl<'a> Planner<'a> {
     }
 
     fn save_probes(&self) {
+        if self.only.is_some() {
+            return;
+        }
         let Some(directory) = &self.state_dir else {
             return;
         };
@@ -696,7 +780,8 @@ impl<'a> Planner<'a> {
     /// A repository whose CI is ours to derive: a non-empty, unarchived original of one of our owners (not a fork, a
     /// pull mirror or a contributed project). A listing entry without a default branch is never probed.
     fn first_party(&self, name: &str, repo: &RepositoryView, owners: &HashSet<&str>) -> bool {
-        owners.contains(name.split('/').next().unwrap_or_default())
+        let owner = name.split('/').next().unwrap_or_default();
+        (owners.contains(owner) || self.only_owner(owner))
             && !repo.default_branch.is_empty()
             && !repo.empty
             && !repo.archived
@@ -728,8 +813,74 @@ impl<'a> Planner<'a> {
         crate::observe::observe_history(self.admin, name, oids)
     }
 
-    /// The plan for the organizations and the repositories. Returns the number of changes and the drift.
+    /// The run: the system hooks and the OAuth2 applications first and on their own (they depend on no organization
+    /// or repository, so a stale declaration elsewhere must not keep them from existing, and a missing secret must
+    /// not stop the repositories); whichever of the three steps fails, the repositories' failure is the one raised
+    /// and a global failure is then reported as `system_hook_error`.
     pub fn run(&mut self) -> Result<(u32, Vec<Drift>)> {
+        let mut hook_failure: Option<Failure> = None;
+        let mut pending: Vec<Map<String, Value>> = Vec::new();
+        {
+            let hooks = self.declaration.system_hooks.clone();
+            let mut globals = crate::global_objects::Globals {
+                admin: self.admin,
+                editor: self.editor,
+                apply: self.apply,
+                secrets: self.secrets.clone(),
+                rotate: self.rotate,
+                changes: self.changes,
+                lines: Vec::new(),
+            };
+            let result = crate::global_objects::system_hooks(&mut globals, &hooks);
+            self.changes = globals.changes;
+            pending.extend(globals.lines);
+            for line in pending.drain(..) {
+                self.record_global(line);
+            }
+            if let Err(error) = result {
+                hook_failure = Some(error);
+            }
+        }
+        {
+            let apps = self.declaration.oauth2_applications.clone();
+            let mut globals = crate::global_objects::Globals {
+                admin: self.admin,
+                editor: self.editor,
+                apply: self.apply,
+                secrets: self.secrets.clone(),
+                rotate: self.rotate,
+                changes: self.changes,
+                lines: Vec::new(),
+            };
+            let result = crate::global_objects::oauth2_applications(&mut globals, &apps);
+            self.changes = globals.changes;
+            pending.extend(globals.lines);
+            for line in pending.drain(..) {
+                self.record_global(line);
+            }
+            if let Err(error) = result {
+                if hook_failure.is_none() {
+                    hook_failure = Some(error);
+                }
+            }
+        }
+        match self.run_repositories() {
+            Ok(result) => match hook_failure {
+                Some(failure) => Err(failure),
+                None => Ok(result),
+            },
+            Err(error) => {
+                if let Some(failure) = &hook_failure {
+                    let line = obj! {"system_hook_error" => format!("Failure: {failure}")};
+                    self.report.line(&line);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The plan for the organizations and the repositories. Returns the number of changes and the drift.
+    fn run_repositories(&mut self) -> Result<(u32, Vec<Drift>)> {
         let declaration = self.declaration;
         let (declared_orgs, declared_repos) =
             (&declaration.organizations, &declaration.repositories);
@@ -739,23 +890,25 @@ impl<'a> Planner<'a> {
             .map(String::as_str)
             .collect();
         let live_orgs: BTreeMap<String, cidf::Organization> =
-            all(|page| self.admin.organizations(page))?
+            all_pages(|page| self.admin.organizations(page))?
                 .into_iter()
                 .map(|o| (o.name.clone(), o))
                 .collect();
         let mut repos: BTreeMap<String, RepositoryView> =
-            all(|page| self.admin.search_repositories(page))?
+            all_pages(|page| self.admin.search_repositories(page))?
                 .into_iter()
                 .map(|r| (r.full_name.clone(), r))
                 .collect();
-        for (name, entry) in declared_orgs {
-            let Some(live) = live_orgs.get(name) else {
-                return Err(Failure(format!(
-                    "Declared organization missing on Forgejo: {name}"
-                )));
-            };
-            if i64::try_from(live.id).ok() != Some(entry.id) {
-                return Err(Failure(format!("Organization identity changed: {name}")));
+        if self.only.is_none() {
+            for (name, entry) in declared_orgs {
+                let Some(live) = live_orgs.get(name) else {
+                    return Err(Failure(format!(
+                        "Declared organization missing on Forgejo: {name}"
+                    )));
+                };
+                if i64::try_from(live.id).ok() != Some(entry.id) {
+                    return Err(Failure(format!("Organization identity changed: {name}")));
+                }
             }
         }
         // The description of a declared organization that states one: reconciled. One without it in the declaration is
@@ -763,6 +916,9 @@ impl<'a> Planner<'a> {
         let mut sorted_orgs: Vec<_> = declared_orgs.iter().collect();
         sorted_orgs.sort_by(|a, b| a.0.cmp(b.0));
         for (name, entry) in sorted_orgs {
+            if self.only.is_some() {
+                continue;
+            }
             if let Some(description) = &entry.description {
                 if live_orgs[name].description != *description {
                     if let Some(editor) = self.editor {
@@ -773,6 +929,9 @@ impl<'a> Planner<'a> {
             }
         }
         for (name, entry) in declared_repos {
+            if self.only.is_some() && !self.only_named(name) {
+                continue;
+            }
             if repos.contains_key(name) {
                 continue;
             }
@@ -814,6 +973,9 @@ impl<'a> Planner<'a> {
 
         // Visibility: compared and reported. Undeclared organizations and repositories are declared private.
         for (name, org) in &live_orgs {
+            if self.only.is_some() {
+                continue;
+            }
             let declared = declared_orgs
                 .get(name)
                 .map_or("private", |o| o.visibility.as_str());
@@ -829,9 +991,31 @@ impl<'a> Planner<'a> {
         // serial reconcile below, so that the per-repository lines keep the order of the script: visibility first, then
         // the history of the same repository.
         let (selected, stored_digests) = self.select(&repos)?;
+        // Absent `--only` names: a declared one was reported above (or created);
+        // an undeclared one is reported here, in the order given.
+        if let Some(set) = &self.only {
+            for name in set.iter() {
+                if !repos.contains_key(name)
+                    && !self
+                        .declaration
+                        .repositories
+                        .keys()
+                        .any(|d| d.to_lowercase() == *name)
+                {
+                    self.report
+                        .line(&obj! {"repository" => name, "state" => "absent"});
+                }
+            }
+        }
         for (name, repo) in &repos {
+            if self.only.is_some() && !self.only_named(name) {
+                continue;
+            }
             let owner = name.split('/').next().unwrap_or_default();
-            if !live_orgs.contains_key(owner) && !personal.contains(owner) {
+            if !live_orgs.contains_key(owner)
+                && !personal.contains(owner)
+                && !self.only_owner(owner)
+            {
                 continue; // other users' repositories are not ours to judge
             }
             // Visibility: compared for every repository, selected or not (it costs no request).
@@ -887,6 +1071,9 @@ impl<'a> Planner<'a> {
         let mut budget = self.budget;
         let mut derived: BTreeMap<String, CiState> = BTreeMap::new();
         for (name, repo) in &repos {
+            if self.only.is_some() && !self.only_named(name) {
+                continue;
+            }
             if self.walk_on() && !selected.contains(name) {
                 continue;
             }
@@ -948,6 +1135,9 @@ impl<'a> Planner<'a> {
         let mut sorted_repos: Vec<_> = declared_repos.iter().collect();
         sorted_repos.sort_by(|a, b| a.0.cmp(b.0));
         for (name, entry) in sorted_repos {
+            if self.only.is_some() && !self.only_named(name) {
+                continue;
+            }
             if self.walk_on() && !selected.contains(name) {
                 continue;
             }
@@ -960,8 +1150,8 @@ impl<'a> Planner<'a> {
                     .entry("has_actions".to_owned())
                     .or_insert(Value::Bool(state.ccid));
             }
-            // `archived`: a repository declared archived is made read-only LAST (after its topics — and, once ported,
-            // its hooks, deploy keys and branch protections — are right), and once it is archived on the forge its
+            // `archived`: a repository declared archived is made read-only LAST (after its topics, hooks, deploy keys
+            // and branch protections are right), and once it is archived on the forge its
             // other state is left alone: Forgejo answers HTTP 423 to every write on an archived repository, so a
             // reconcile that kept writing would fail on it every run. Declared `archived: false` lifts the archive
             // FIRST, so the rest can be written again. The final `{archived: true}` step is compared with the live
@@ -978,8 +1168,15 @@ impl<'a> Planner<'a> {
                 if let Some(topics) = &entry.topics {
                     self.topics(name, topics, live)?;
                 }
-                // hooks, deploy keys and declared branch protections are not ported yet: they go here, between the
-                // topics and the archive, once they are.
+                if let Some(hooks) = &entry.hooks {
+                    self.hooks(name, hooks)?;
+                }
+                if let Some(keys) = &entry.deploy_keys {
+                    self.deploy_keys(name, keys)?;
+                }
+                if let Some(protections) = &entry.branch_protections {
+                    self.branch_protections(name, protections)?;
+                }
             }
             if archived == Some(true) {
                 let archive: IndexMap<String, Value> =
@@ -989,6 +1186,8 @@ impl<'a> Planner<'a> {
         }
         self.derived_protections(&repos, &derived)?;
         self.save_probes();
+        crate::org_objects::teams(self, &live_orgs)?;
+        crate::org_objects::org_actions_secrets(self, &live_orgs)?;
         // Record digests only after a successful run (exit 0 or 3).
         self.record_digests(&repos, &selected, &stored_digests, &derived)?;
         self.report.line(
@@ -1046,6 +1245,9 @@ impl<'a> Planner<'a> {
     ) -> Result<()> {
         let declared = &self.declaration.repositories;
         for (name, state) in derived {
+            if self.only.is_some() && !self.only_named(name) {
+                continue;
+            }
             let entry = declared.get(name);
             // A repository declared archived is archived by the end of the run's writes, and the forge answers 423 to a
             // protection write on an archived repository: it is left out even while it is not archived yet.

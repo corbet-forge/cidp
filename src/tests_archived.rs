@@ -2,9 +2,8 @@
 //! `e61d63021c`) for the `archived` setting: the repository is made read-only LAST, and an archived one keeps the rest
 //! of its state as it is (Forgejo answers 423, and so does the fake).
 //!
-//! The Python declaration also has `"hooks": []` on `team/public`: hooks are not ported yet, so they are left out here;
-//! once they are, they are written between the topics and the archive and skipped while frozen, like the topics.
-use crate::plan::Options;
+//! The Python declaration also has `"hooks": []` on `team/public`, written between the topics and the archive and
+//! skipped while frozen, like the topics.
 use crate::tests::*;
 use crate::tests_repos::{apply_with, pair};
 use crate::validate::validate;
@@ -17,6 +16,7 @@ fn decl(archived: bool) -> Value {
     let mut d = declaration();
     d["repositories"]["team/public"]["settings"]["archived"] = json!(archived);
     d["repositories"]["team/public"]["topics"] = json!(["rust"]);
+    d["repositories"]["team/public"]["hooks"] = json!([]);
     d
 }
 
@@ -55,7 +55,12 @@ fn it_is_declared_compared_applied_last_and_then_left_alone() {
     );
     repo(&fake, "team/deploy", true, json!({}));
     let (admin, editor) = pair(&fake);
-    let plan = apply_with(&decl(true), &admin, &editor, Options::new(&[], None));
+    let plan = apply_with(
+        &decl(true),
+        &admin,
+        &editor,
+        options_with_secrets(&[], None),
+    );
     plan.result.as_ref().unwrap();
     assert_eq!(fake.stored_repo("team/public").unwrap()["archived"], true);
     assert_eq!(
@@ -79,7 +84,12 @@ fn it_is_declared_compared_applied_last_and_then_left_alone() {
     ));
     // converged: a second apply writes nothing
     let before = fake.writes().len();
-    let again = apply_with(&decl(true), &admin, &editor, Options::new(&[], None));
+    let again = apply_with(
+        &decl(true),
+        &admin,
+        &editor,
+        options_with_secrets(&[], None),
+    );
     assert_eq!(again.result.unwrap().0, 0);
     assert_eq!(fake.writes().len(), before);
     no_visibility_write(&fake);
@@ -97,7 +107,12 @@ fn an_archived_repository_is_not_written_to_beyond_the_switch() {
     );
     repo(&fake, "team/deploy", true, json!({}));
     let (admin, editor) = pair(&fake);
-    let plan = apply_with(&decl(true), &admin, &editor, Options::new(&[], None));
+    let plan = apply_with(
+        &decl(true),
+        &admin,
+        &editor,
+        options_with_secrets(&[], None),
+    );
     plan.result.as_ref().unwrap();
     assert!(
         writes_to(&fake, "/repos/team/public").is_empty(),
@@ -144,9 +159,14 @@ fn a_plan_writes_nothing_and_false_lifts_the_archive_first() {
     );
     repo(&fake, "team/deploy", true, json!({}));
     let (admin, editor) = pair(&fake);
-    apply_with(&decl(false), &admin, &editor, Options::new(&[], None))
-        .result
-        .unwrap();
+    apply_with(
+        &decl(false),
+        &admin,
+        &editor,
+        options_with_secrets(&[], None),
+    )
+    .result
+    .unwrap();
     assert_eq!(fake.stored_repo("team/public").unwrap()["archived"], false);
     assert_eq!(
         fake.stored_repo("team/public").unwrap()["topics"],
@@ -210,7 +230,7 @@ fn an_archived_repository_gets_no_derived_actions_or_protection_correction() {
         .unwrap()
         .remove("topics");
     let (admin, editor) = pair(&fake);
-    let plan = apply_with(&d, &admin, &editor, Options::new(&[], None));
+    let plan = apply_with(&d, &admin, &editor, options_with_secrets(&[], None));
     plan.result.as_ref().unwrap();
     // no `has_actions` change for it (the derived switch leaves archived repositories out), and no write at all to it:
     // declared archived and archived live, every other step is skipped and the archive itself is already right
@@ -266,7 +286,7 @@ fn a_repository_declared_archived_gets_no_derived_correction_before_it_is_archiv
     let (admin, editor) = pair(&fake);
     for apply in [false, true] {
         let plan = if apply {
-            apply_with(&d, &admin, &editor, Options::new(&[], None))
+            apply_with(&d, &admin, &editor, options_with_secrets(&[], None))
         } else {
             run(&d, &admin)
         };

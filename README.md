@@ -14,8 +14,8 @@ branch protections), teams, organization Actions secrets, system hooks and OAuth
 slice, of `scripts/forge-state.py` of the infra repository; the declaration (`configs/forge/forge-state.json`) does not
 change format.
 
-Status: pilot (`0.1.0`). What is in the table works and is tested against `cidf::testing::FakeForgejo` and, read-only,
-against the live forge. What is not in the table does not exist yet: those modes answer "not yet ported" and exit 2.
+Status: pilot (`0.1.0`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
+tests carried over) and, read-only, against the live forge.
 
 | Mode | State |
 |---|---|
@@ -23,17 +23,18 @@ against the live forge. What is not in the table does not exist yet: those modes
 | `forbidden-list` | the forge guard's list, byte-equal to the script's |
 | `moved-list` | the guard's list of moved repositories (`moved_from`): one `destination source commit` line each, byte-equal to the script's |
 | `signed-push-list` | the guard's list of the repositories whose pushes must be signed (`signed_push`): one `owner/repo scheme mode refs keys-list keys-dir` line each, byte-equal to the script's |
-| `plan` | organizations and repositories: identity, description, absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics, and the derived correction of an existing branch protection's required status checks (`branch-protection-derived-update`; none is ever created). With `--digests`, only selected repositories are read per-repository. `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is; one declared archived is also left out of the derived protection correction in the run that archives it, which the script is not: the forge answers 423 there). Not yet: hooks, deploy keys, declared branch protections, teams, organization secrets, system hooks, OAuth2 applications |
-| `apply` | organizations and repositories: the organization description, create, settings, topics, the derived correction of an existing branch protection; each write is read back and a write the forge does not show is an error. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is). Not yet: the same for hooks, keys, declared protections, teams, secrets, system hooks and applications |
-| `check`, `--only`, the verdict of `apply --state-dir`, `--rotate-hook-secrets` | not yet |
+| `plan` | the system hooks and OAuth2 applications, then the organizations (identity, description, teams, organization Actions secrets) and the repositories: absent, create (plan only), renamed, visibility drift, forbidden or private history, CI derived from `.ci/ccid.toml`, `ci-workflow-missing`, `ci-missing`, settings, topics, hooks, deploy keys, declared branch protections, and the derived correction of an existing branch protection's required status checks (`branch-protection-derived-update`; none is ever created). With `--digests`, only selected repositories are read per-repository. `--only OWNER/REPO...` restricts the run to those repositories (a fresh CI read, the probe cache and the digests untouched, organizations and system hooks skipped, an absent one reported `absent`). `archived` is a setting and is applied last (`archived: false` lifts the archive first; a repository declared archived that is archived on the forge keeps the rest of its state as it is; one declared archived is also left out of the derived protection correction in the run that archives it, which the script is not: the forge answers 423 there) |
+| `apply` | the same objects, written: each write is read back and a write the forge does not show is an error. Hook, system hook and organization secret values come from `--secret-dir` (the unit's decrypted files) or the brain's sops files; a value is sent when its object is created or differs, and again only with `--rotate-hook-secrets`. It is the one mode that holds an `Editor`; a plan holds none and its transport is read-only. With `--state-dir DIR` the run is a unit: its verdict (`status.json`: `healthy`, `drift` with at most twenty lines, or `failing` with the error) is published there and the exit status is 0 in every case (a run with `--only` is not a verdict of the forge and exits as the script does) |
+| `check` | the ccid gate: the declaration, the ccid policy (`--settings`) and the live visibility agree on every location (Forgejo through the API; GitLab and Bitbucket anonymously and, with `--ssh-dir`, by `git ls-remote` over the repository key where a private repository cannot be read that way, otherwise through their API with a token, for Bitbucket one file per repository); one `visibility-parity` JSON line |
 
 ```text
 cidp validate                      # in an infra checkout: configs/forge/forge-state.json and placement.json
 cidp forbidden-list
 cidp moved-list
 cidp signed-push-list
-cidp plan --secrets ~/agents/knowledge/secrets [--state-dir DIR] [--digests FILE] [--full]
-cidp apply --secrets ~/agents/knowledge/secrets [--digests FILE] [--full]
+cidp plan --secrets ~/agents/knowledge/secrets [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...]
+cidp apply --secrets ~/agents/knowledge/secrets [--secret-dir DIR] [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...] [--rotate-hook-secrets]
+cidp check --settings FILE --token-dir DIR --ssh-dir DIR
 ```
 
 `plan` and `apply` read the rendered workflows of the repositories whose protection they derive (one listing and one read per
@@ -48,7 +49,7 @@ digests and observes everything again (new ones are still written). The per-repo
 repositories run concurrently behind one adaptive gate (an AIMD limit on requests in flight, no fixed pace);
 writes stay serial and a write is never retried by the transport.
 
-Exit status: 0 done, 1 the run failed, 2 usage error or a mode not yet ported, 3 drift (`plan`).
+Exit status: 0 done, 1 the run failed, 2 usage error, 3 drift (`plan` and `apply`).
 
 `apply` writes to the live forge. `plan` sends GET requests only, never follows a redirect, and takes the token as one value: from
 `api_token` of `<secrets>/forgejo.yml` through sops, or from the file `<token-dir>/forgejo`. Nothing secret is printed.

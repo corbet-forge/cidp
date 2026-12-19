@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-const HOOK_URL: &str = "http://relay.example/api/webhook";
-const KEY: &str =
+pub(crate) const HOOK_URL: &str = "http://relay.example/api/webhook";
+pub(crate) const KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBqz1u6AXjsfpZdSZLSUAFsTb92dWQNUosWjqOvpg+ht render push";
 
 /// A change to a declaration, and the word the refusal of it must carry.
@@ -36,7 +36,7 @@ pub(crate) fn parse(value: &Value) -> Result<Declaration, String> {
 }
 
 /// The declaration is refused: by its types (a parse error) or by `validate`; `word` is in the message when given.
-fn refused(value: &Value, word: &str) {
+pub(crate) fn refused(value: &Value, word: &str) {
     match parse(value).and_then(|d| validate(&d, None)) {
         Ok(()) => panic!("accepted: {value}"),
         Err(message) => assert!(
@@ -46,7 +46,7 @@ fn refused(value: &Value, word: &str) {
     }
 }
 
-fn valid(value: &Value) {
+pub(crate) fn valid(value: &Value) {
     validate(&parse(value).unwrap(), None).unwrap();
 }
 
@@ -630,6 +630,8 @@ pub(crate) fn repo(fake: &FakeForgejo, name: &str, private: bool, extra: Value) 
     fake.repo(v);
 }
 
+/// The plan over `admin`: a declaration that declares hooks is read with a `Secrets` over a temp dir holding their
+/// values (the brief's sanctioned fixture; `StaticSecrets` of the script this program replaces).
 pub(crate) fn run_with(decl: &Value, admin: &Admin, options: Options) -> Plan {
     let out = Buf::default();
     let d = parse(decl).unwrap();
@@ -638,8 +640,42 @@ pub(crate) fn run_with(decl: &Value, admin: &Admin, options: Options) -> Plan {
     Plan { result, out }
 }
 
+/// Options with the test `Secrets`: a temp dir leaked for the run holding `s3cret-<name>` for every hook secret the
+/// test declaration names, so an apply sends the value the script's `StaticSecrets` sends.
+pub(crate) fn options_with_secrets(
+    contributed: &[String],
+    state_dir: Option<std::path::PathBuf>,
+) -> Options {
+    let mut options = Options::new(contributed, state_dir);
+    options.secrets = Some(secret_dir());
+    options
+}
+
+/// The `Secrets` of the object tests: `s3cret-<relative>` in a temp dir, the file names `Secrets` reads.
+pub(crate) fn secret_dir() -> Arc<crate::secrets::Secrets> {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "secrets/example-webhook.enc",
+        "secrets/gate-webhook.enc",
+        "secrets/relay-webhook.enc",
+    ] {
+        std::fs::write(
+            dir.path().join(name.replace('/', "__")),
+            format!("s3cret-{name}\n"),
+        )
+        .unwrap();
+    }
+    let path = dir.path().to_owned();
+    std::mem::forget(dir);
+    Arc::new(crate::secrets::Secrets::new(
+        Some(&path),
+        std::path::Path::new("/nonexistent"),
+        std::path::Path::new("/nonexistent"),
+    ))
+}
+
 pub(crate) fn run(decl: &Value, admin: &Admin) -> Plan {
-    run_with(decl, admin, Options::new(&[], None))
+    run_with(decl, admin, options_with_secrets(&[], None))
 }
 
 #[test]
@@ -841,12 +877,13 @@ fn topics_are_compared_as_a_set() {
         json!({"topics": ["library", "rust"]}),
     );
     repo(&fake, "team/deploy", true, json!({}));
-    assert_eq!(run(&d, &admin).result.unwrap().0, 0);
+    // the topics alone would be no change; the declared hook and key of team/deploy are (objects are reconciled now)
+    assert_eq!(run(&d, &admin).result.unwrap().0, 2);
     // a listing without topics is asked for them
     let (fake, admin) = forge();
     repo(&fake, "team/public", false, json!({"topics": null}));
     repo(&fake, "team/deploy", true, json!({}));
-    assert_eq!(run(&d, &admin).result.unwrap().0, 1);
+    assert_eq!(run(&d, &admin).result.unwrap().0, 3);
     assert!(fake
         .reads()
         .contains(&"/repos/team/public/topics".to_owned()));
@@ -890,14 +927,15 @@ fn the_summary_line_and_the_exit_inputs() {
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     let plan = run(&declaration(), &admin);
-    assert_eq!(plan.result.unwrap(), (0, vec![]));
+    // the declared hook and deploy key of team/deploy are the two changes; nothing else differs
+    assert_eq!(plan.result.unwrap(), (2, vec![]));
     assert_eq!(
         plan.out.lines().last().unwrap(),
-        &json!({"changes": 0, "drift": 0, "apply": false})
+        &json!({"changes": 2, "drift": 0, "apply": false})
     );
     assert_eq!(
         plan.out.text().lines().last().unwrap(),
-        r#"{"changes": 0, "drift": 0, "apply": false}"#
+        r#"{"changes": 2, "drift": 0, "apply": false}"#
     );
     assert!(fake.writes().is_empty());
 }

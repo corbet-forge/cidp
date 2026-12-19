@@ -239,13 +239,15 @@ fn apply_corrects_and_never_creates_nor_touches_push_or_other_rules() {
             "{name}"
         );
     }
+    // every protection write but the declared list's own creation is a derived correction (a PATCH)
     assert!(protection_writes(&fake)
         .iter()
-        .all(|w| w.method == Method::Patch));
+        .all(|w| w.method == Method::Patch || w.path.contains("/team/declared/")));
     // the correction sends the push setting back as it is and nothing else about pushing; the other rule of that
     // repository is not touched
     let patches: std::collections::BTreeMap<String, Value> = protection_writes(&fake)
         .into_iter()
+        .filter(|w| w.method == Method::Patch)
         .map(|w| (w.path, w.body.unwrap()))
         .collect();
     assert_eq!(
@@ -306,16 +308,26 @@ fn a_gate_a_declared_list_and_an_opt_out_are_left_alone() {
         fake.stored_protections("team/gate")[0]["status_check_contexts"],
         json!(["yard check"])
     );
-    // a repository that declares its complete list of protections, or opts out, is not even looked at
+    // `declared` declares its complete list: the list itself is reconciled (its rule created, with no derived
+    // correction and no status contexts added), and its workflows are never read for a derivation
+    let declared_rules = fake.stored_protections("team/declared");
+    assert_eq!(declared_rules.len(), 1);
+    assert_eq!(
+        declared_rules[0],
+        json!({"branch_name": "main", "rule_name": "main", "enable_push": true, "apply_to_admins": true,
+               "enable_push_whitelist": false, "require_signed_commits": false})
+    );
+    assert!(!declared_rules[0]
+        .as_object()
+        .unwrap()
+        .contains_key("status_check_contexts"));
+    // an opt-out is not even looked at for a derivation
+    assert!(fake.stored_protections("team/optout").is_empty());
     for name in ["declared", "optout"] {
-        assert!(fake.stored_protections(&format!("team/{name}")).is_empty());
         let looked: Vec<String> = fake
             .reads()
             .into_iter()
-            .filter(|p| {
-                p.starts_with(&format!("/repos/team/{name}/branch_protections"))
-                    || p.starts_with(&format!("/repos/team/{name}/contents/.forgejo/workflows/"))
-            })
+            .filter(|p| p.starts_with(&format!("/repos/team/{name}/contents/.forgejo/workflows/")))
             .collect();
         assert!(looked.is_empty(), "{name}: {looked:?}");
     }
@@ -472,7 +484,9 @@ fn reads_are_cached_and_limited_per_run() {
     plan.result.as_ref().unwrap();
     assert!(derived_lines(&plan).is_empty());
     assert_eq!(reads_of_files(&fresh), 0);
-    assert!(protection_writes(&fresh).is_empty());
+    // the declared list's own creation is not a derivation: it still happens (and it is the only protection write)
+    assert_eq!(protection_writes(&fresh).len(), 1);
+    assert_eq!(protection_writes(&fresh)[0].method, Method::Post);
 }
 
 /// A budget is per run: what it does not reach is left to the next run, and what was read is not read again.

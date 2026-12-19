@@ -1,0 +1,333 @@
+//! `--only` (M16): only the named repositories are reconciled. The run still
+//! lists organizations and repositories (cheap, needed to find them), but
+//! nothing below `/repos/` is read or written for an unnamed repository, no
+//! `/orgs` request goes beyond the listing, the probe cache and the digests
+//! are neither read nor saved, and the summary is as always.
+//!
+//! The brief's cases: only the named repositories are read or written; a
+//! named repository whose `.ci/ccid.toml` appeared since the probe cache was
+//! written gets `has_actions` switched on in the same run (the cache is
+//! bypassed); the cache file is unchanged after the run; unnamed drift is
+//! not reported; a named repository that is not on the forge is reported
+//! `absent` with no failure. (A malformed name is exit 2: `tests/cli.rs`.)
+use crate::plan::Options;
+use crate::tests::*;
+use cidf::testing::FakeForgejo;
+use cidf::{administer, Forge, Kind};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+fn only(names: &[&str]) -> Option<HashSet<String>> {
+    Some(names.iter().map(|n| (*n).to_owned()).collect())
+}
+
+fn only_options(names: &[&str], state_dir: Option<std::path::PathBuf>) -> Options {
+    let mut o = Options::new(&contributed(), state_dir);
+    o.only = only(names);
+    o
+}
+
+/// The path of every request below `/repos/` (the listing is `/repos/search`).
+fn repo_requests(fake: &FakeForgejo) -> Vec<String> {
+    fake.requests()
+        .iter()
+        .map(|r| r.path.clone())
+        .filter(|p| {
+            p.starts_with("/repos/")
+                && !p.starts_with("/repos/search")
+                && p.matches('/').count() >= 3
+        })
+        .collect()
+}
+
+fn org_requests(fake: &FakeForgejo) -> Vec<String> {
+    fake.requests()
+        .iter()
+        .map(|r| r.path.clone())
+        .filter(|p| p.starts_with("/orgs"))
+        .collect()
+}
+
+/// Two declared repositories and one undeclared, all with drift or changes
+/// waiting, on a forge where `team` exists.
+fn three_repos() -> (Arc<FakeForgejo>, Value) {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    // team/a: a settings drift (description), a topic drift, forbidden history.
+    repo(
+        &fake,
+        "team/a",
+        true,
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1",
+               "description": "old", "topics": ["stale"]}),
+    );
+    fake.commit("team/a", &"a".repeat(40));
+    // team/b: a visibility drift (declared private, live public).
+    repo(
+        &fake,
+        "team/b",
+        false,
+        json!({"has_actions": false, "default_branch": "main", "id": 2, "updated_at": "t1"}),
+    );
+    // team/free: undeclared.
+    repo(
+        &fake,
+        "team/free",
+        true,
+        json!({"has_actions": false, "default_branch": "main", "id": 3, "updated_at": "t1"}),
+    );
+    let mut d = declaration();
+    d["repositories"] = json!({
+        "team/a": {"visibility": "private",
+                   "settings": {"description": "new"},
+                   "topics": ["rust"],
+                   "forbidden_commits": ["a".repeat(40)]},
+        "team/b": {"visibility": "private", "settings": {"description": "b"}}});
+    d["organizations"]["team"]["description"] = json!("The team");
+    (fake, d)
+}
+
+fn admin_of(fake: &Arc<FakeForgejo>) -> cidf::Admin {
+    administer(
+        Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+        fake.clone(),
+        None,
+    )
+}
+
+#[test]
+fn only_the_named_repository_is_read_or_written() {
+    let (fake, d) = three_repos();
+    let plan = run_with(&d, &admin_of(&fake), only_options(&["team/a"], None));
+    let (_, drift) = plan.result.unwrap();
+    let lines = plan.out.lines();
+
+    // the named repository's own changes and drift are reported …
+    assert!(lines
+        .iter()
+        .any(|l| l["change"] == "settings" && l["repository"] == "team/a"));
+    assert!(lines
+        .iter()
+        .any(|l| l["change"] == "topics" && l["repository"] == "team/a"));
+    assert!(drift
+        .iter()
+        .any(|dr| dr.kind == "forbidden-history" && dr.fields["repository"] == "team/a"));
+    assert!(lines.last().unwrap()["changes"].as_u64().unwrap() >= 2);
+
+    // … and nothing else is: no visibility drift of team/b, no organization
+    // description, no settings of team/b or team/free.
+    assert!(!drift.iter().any(|dr| dr.fields["repository"] == "team/b"));
+    assert!(!lines.iter().any(|l| l["organization"] == "team"));
+    assert!(!lines
+        .iter()
+        .any(|l| l["repository"] == "team/b" || l["repository"] == "team/free"));
+
+    // the request log: listing only, plus requests for the named one below
+    // /repos/; nothing for any other repository and no /orgs beyond the
+    // listing.
+    for p in repo_requests(&fake) {
+        assert!(
+            p.starts_with("/repos/team/a"),
+            "a request for an unnamed repository: {p}"
+        );
+    }
+    assert!(repo_requests(&fake)
+        .iter()
+        .any(|p| p.starts_with("/repos/team/a")));
+    assert!(
+        org_requests(&fake)
+            .iter()
+            .all(|p| p == "/orgs" || p.starts_with("/orgs?")),
+        "{:?}",
+        org_requests(&fake)
+    );
+    assert!(fake.writes().is_empty()); // a plan
+}
+
+#[test]
+fn a_named_repository_absent_is_reported_and_not_a_failure() {
+    let (fake, d) = three_repos();
+    // team/gone is declared (with a second field, so it is no redundant
+    // entry) and not on the forge.
+    let mut d = d.clone();
+    d["repositories"]["team/gone"] =
+        json!({"visibility": "private", "settings": {"description": "gone"}});
+    let plan = run_with(
+        &d,
+        &admin_of(&fake),
+        only_options(&["team/gone", "team/a"], None),
+    );
+    let (changes, drift) = plan.result.unwrap();
+    assert!(plan
+        .out
+        .lines()
+        .contains(&json!({"repository": "team/gone", "state": "absent"})));
+    // no failure, and team/a was still reconciled
+    assert!(changes >= 1, "{changes}");
+    let _ = drift;
+    for p in repo_requests(&fake) {
+        assert!(p.starts_with("/repos/team/a"), "{p}");
+    }
+}
+
+#[test]
+fn an_absent_named_repository_that_is_not_declared_is_reported() {
+    let (fake, d) = three_repos();
+    let plan = run_with(&d, &admin_of(&fake), only_options(&["team/nowhere"], None));
+    let (changes, drift) = plan.result.unwrap();
+    assert_eq!((changes, drift.len()), (0, 0));
+    assert!(plan
+        .out
+        .lines()
+        .contains(&json!({"repository": "team/nowhere", "state": "absent"})));
+    assert!(
+        repo_requests(&fake).is_empty(),
+        "{:?}",
+        repo_requests(&fake)
+    );
+}
+
+#[test]
+fn only_creates_a_named_declared_repository() {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(
+        &fake,
+        "team/other",
+        true,
+        json!({"has_actions": false, "default_branch": "main", "id": 2, "updated_at": "t1",
+               "description": "other"}),
+    );
+    let mut d = declaration();
+    d["repositories"]["team/new"] =
+        json!({"visibility": "private", "create": true, "settings": {"description": "new repo"}});
+    d["repositories"]["team/other"] =
+        json!({"visibility": "private", "settings": {"description": "declared"}});
+    // a plan of the named, absent, create-declared repository reports its
+    // creation (and nothing for team/other, whose description also drifts).
+    let plan = run_with(&d, &admin_of(&fake), only_options(&["team/new"], None));
+    let (changes, drift) = plan.result.unwrap();
+    assert_eq!(drift.len(), 0);
+    assert!(plan
+        .out
+        .lines()
+        .contains(&json!({"action": "create", "repository": "team/new", "applied": false})));
+    assert_eq!(changes, 1);
+    assert!(fake.writes().is_empty());
+    assert!(fake.stored_repo("team/new").is_none());
+    assert!(!plan
+        .out
+        .lines()
+        .iter()
+        .any(|l| l["repository"] == "team/other"));
+}
+
+/// A cache written for `team/a` without a `.ci/ccid.toml`: the file has since
+/// appeared, so the named repository gets Actions on in the same run (the
+/// cache is bypassed); the cache file is unchanged after the run; and the
+/// unnamed repository is not probed at all.
+#[test]
+fn the_probe_cache_is_bypassed_and_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    // the cached answer for team/a (id 1, updated_at t1) says: no ccid.toml.
+    let cache_before =
+        r#"{"1": {"at": "t1", "time": 1000.0, "ccid": false, "workflows": false, "code": false}} "#
+            .strip_suffix(' ')
+            .unwrap()
+            .to_owned();
+    std::fs::write(dir.path().join("ci-probes.json"), &cache_before).unwrap();
+
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(
+        &fake,
+        "team/a",
+        true,
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+    );
+    fake.file("team/a", ".ci/ccid.toml");
+    fake.file("team/a", ".forgejo/workflows/ci.yml");
+    repo(
+        &fake,
+        "team/b",
+        true,
+        json!({"has_actions": false, "default_branch": "main", "id": 2, "updated_at": "t1"}),
+    );
+    fake.file("team/b", ".ci/ccid.toml");
+    let mut d = ci_declaration(json!({}));
+    d["repositories"] = json!({});
+
+    let mut options = only_options(&["team/a"], Some(dir.path().to_owned()));
+    options.now = Box::new(|| 1001.0);
+    let plan = run_with(&d, &admin_of(&fake), options);
+    plan.result.as_ref().unwrap();
+
+    // has_actions switched on for the named one, read fresh …
+    assert!(plan.out.lines().contains(
+        &json!({"repository": "team/a", "change": "settings", "to": {"has_actions": true}, "applied": false})
+    ));
+    // … the unnamed one was not probed and got no line …
+    assert!(fake.reads().iter().all(|p| !p.starts_with("/repos/team/b")));
+    assert!(!plan.out.lines().iter().any(|l| l["repository"] == "team/b"));
+    // … a fresh read of the named one's contents happened …
+    assert!(fake
+        .reads()
+        .iter()
+        .any(|p| p.starts_with("/repos/team/a/contents")));
+    // … and the cache file is exactly what it was.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ci-probes.json")).unwrap(),
+        cache_before
+    );
+}
+
+/// The same cache, without `--only`, would answer from the cache and leave
+/// Actions off: the bypass above is what switches it on.
+#[test]
+fn without_only_the_fresh_cache_would_keep_actions_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ci-probes.json"),
+        r#"{"1": {"at": "t1", "time": 1000.0, "ccid": false, "workflows": false, "code": false}}"#,
+    )
+    .unwrap();
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(
+        &fake,
+        "team/a",
+        true,
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+    );
+    fake.file("team/a", ".ci/ccid.toml");
+    fake.file("team/a", ".forgejo/workflows/ci.yml");
+    let mut options = Options::new(&[], Some(dir.path().to_owned()));
+    options.now = Box::new(|| 1001.0);
+    // well within the TTL, so the cache answers
+    let plan = run_with(&ci_declaration(json!({})), &admin_of(&fake), options);
+    plan.result.as_ref().unwrap();
+    assert!(!plan
+        .out
+        .lines()
+        .iter()
+        .any(|l| { l["repository"] == "team/a" && l["change"] == "settings" }));
+}
+
+/// With `--only`, no digests are read or written either, even when a digests
+/// path is named.
+#[test]
+fn digests_are_neither_read_nor_written_with_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let digests = dir.path().join("digests.json");
+    std::fs::write(&digests, "{\"format\":1,\"entries\":{}}\n").unwrap();
+    let (fake, d) = three_repos();
+    let mut options = only_options(&["team/a"], None);
+    options.digests_path = Some(digests.clone());
+    let plan = run_with(&d, &admin_of(&fake), options);
+    plan.result.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&digests).unwrap(),
+        "{\"format\":1,\"entries\":{}}\n"
+    );
+}

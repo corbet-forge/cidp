@@ -35,7 +35,7 @@ pub(crate) fn apply_with(decl: &Value, admin: &Admin, editor: &Editor, options: 
 
 fn apply(decl: &Value, fake: &Arc<FakeForgejo>) -> Plan {
     let (admin, editor) = pair(fake);
-    apply_with(decl, &admin, &editor, Options::new(&[], None))
+    apply_with(decl, &admin, &editor, options_with_secrets(&[], None))
 }
 
 /// No write of a run carries a visibility field, except the body that creates a repository.
@@ -534,7 +534,7 @@ fn a_run_cut_after_two_writes_is_finished_by_the_next_without_repeating() {
             administer(forge(), http.clone(), None),
             editor(forge(), http, None),
         );
-        apply_with(&d, &admin, &ed, Options::new(&[], None))
+        apply_with(&d, &admin, &ed, options_with_secrets(&[], None))
     };
     let names = |from: usize| -> Vec<String> {
         fake.writes()[from..]
@@ -545,13 +545,15 @@ fn a_run_cut_after_two_writes_is_finished_by_the_next_without_repeating() {
     // run 1: the organization, the creation, then the third write is cut
     assert!(run(&flaky).result.is_err());
     assert_eq!(names(0), ["Patch /orgs/team", "Post /orgs/team/repos"]);
-    // run 2: what is left, once each
+    // run 2: what is left, once each. The object writes come with their repository (in name order).
     flaky.fail_at.store(0, Ordering::SeqCst);
     run(&flaky).result.unwrap();
     assert_eq!(
         names(2),
         [
             "Patch /repos/team/deploy",
+            "Post /repos/team/deploy/hooks",
+            "Post /repos/team/deploy/keys",
             "Patch /repos/team/public",
             "Put /repos/team/public/topics"
         ]
