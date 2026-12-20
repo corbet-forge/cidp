@@ -18,9 +18,12 @@
 //! `--limit-seconds` deadline. When S1 != S2 or E1 != E2 the forge moved
 //! between the two script reads and the sample is `"unstable"` (not counted
 //! either way); otherwise it is `same` true exactly when C equals S1 byte
-//! for byte and EC equals E1. With `--digests FILE` the cidp child is then
-//! run twice more with `--digests FILE` instead of `--full` (the first call
-//! fills the file) and the second output is compared with C (`walk_same`).
+//! for byte and EC equals E1. With `--digests FILE` the cidp child is run
+//! twice more with `--digests FILE` instead of `--full` (the first call
+//! fills the file) before the second script read, so that the forge cannot
+//! change during the walk unseen; its second output is compared with C
+//! (`walk_same`). A command line containing the word `apply` (the script's or
+//! cidp's) is refused with exit 2: a shadow never writes.
 //!
 //! A child that cannot be started or that outlives the deadline makes the
 //! sample `"error"` with a short generic text (no child output in it); it
@@ -94,6 +97,18 @@ pub fn run_with_program(options: &Options, program: &Path) -> ExitCode {
     };
     if options.script.first().is_none_or(|s| s.is_empty()) {
         eprintln!("cidp shadow: a SCRIPT command is required after --");
+        return ExitCode::from(2);
+    }
+    // A shadow must never be able to write: a command line naming `apply` (the script's or cidp's) is refused.
+    if options
+        .script
+        .iter()
+        .chain(options.cidp_args.iter())
+        .any(|word| word == "apply")
+    {
+        eprintln!(
+            "cidp shadow: a command line containing `apply` is refused: a shadow never writes"
+        );
         return ExitCode::from(2);
     }
     let sample = run_sample(options, program);
@@ -265,6 +280,24 @@ pub fn run_sample(options: &Options, program: &Path) -> Value {
         Ok(run) => run,
         Err(error) => return error_sample(Some(first.exit), None, error),
     };
+    // The walk runs between the two script reads as well, so that a forge change during it makes the sample
+    // unstable and never a false `walk_same: false`.
+    let mut second_walk_stdout: Option<Vec<u8>> = None;
+    if let Some(digests) = &options.digests {
+        let mut walk_args: Vec<String> = vec!["plan".into()];
+        walk_args.extend(options.cidp_args.iter().cloned());
+        walk_args.push("--digests".into());
+        walk_args.push(digests.to_string_lossy().into_owned());
+        // The first call fills the digests file; the second is the cheap
+        // one whose output must equal the full run's.
+        if let Err(error) = run_child(program, &walk_args, deadline, "cidp") {
+            return error_sample(Some(first.exit), Some(full.exit), error);
+        }
+        match run_child(program, &walk_args, deadline, "cidp") {
+            Ok(second_walk) => second_walk_stdout = Some(second_walk.stdout),
+            Err(error) => return error_sample(Some(first.exit), Some(full.exit), error),
+        }
+    }
     let second = match run_child(&script_program, script_args, deadline, "script") {
         Ok(run) => run,
         Err(error) => return error_sample(Some(first.exit), Some(full.exit), error),
@@ -272,7 +305,7 @@ pub fn run_sample(options: &Options, program: &Path) -> Value {
 
     if first.stdout != second.stdout || first.exit != second.exit {
         // The forge moved between the two script reads: not counted either
-        // way, and the cidp output is not compared (nor walked).
+        // way, and the cidp output is not compared (nor is the walk).
         return sample_value(SampleInput {
             at,
             revision,
@@ -293,23 +326,7 @@ pub fn run_sample(options: &Options, program: &Path) -> Value {
         Some(first_difference(&first.stdout, &full.stdout))
     };
 
-    let mut walk_same = None;
-    if let Some(digests) = &options.digests {
-        let mut walk_args: Vec<String> = vec!["plan".into()];
-        walk_args.extend(options.cidp_args.iter().cloned());
-        walk_args.push("--digests".into());
-        walk_args.push(digests.to_string_lossy().into_owned());
-        // The first call fills the digests file; the second is the cheap
-        // one whose output must equal the full run's.
-        if let Err(error) = run_child(program, &walk_args, deadline, "cidp") {
-            return error_sample(Some(first.exit), Some(full.exit), error);
-        }
-        match run_child(program, &walk_args, deadline, "cidp") {
-            Ok(second_walk) => walk_same = Some(second_walk.stdout == full.stdout),
-            Err(error) => return error_sample(Some(first.exit), Some(full.exit), error),
-        }
-    }
-
+    let walk_same = second_walk_stdout.map(|walk| walk == full.stdout);
     sample_value(SampleInput {
         at,
         revision,
@@ -396,7 +413,20 @@ fn run_child(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = match command.spawn() {
+    // A program that another thread of this process is still writing is briefly "text file busy" (a fork of that
+    // thread holds the write handle until its exec): wait a moment and try again, a few times.
+    let mut attempts = 0;
+    let mut child = match loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            other => break other,
+        }
+    } {
         Ok(child) => child,
         Err(_) => {
             let _ = std::fs::remove_file(&path);
@@ -722,6 +752,58 @@ mod tests {
         assert!(sample.get("first_difference").is_none(), "{sample}");
         // The cidp side ran between the script reads, as specified.
         assert_eq!(std::fs::read_to_string(&cidp_counter).unwrap(), "1");
+    }
+
+    #[test]
+    fn a_command_line_naming_apply_is_refused_and_nothing_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("ran");
+        let script = write_exe(
+            directory.path(),
+            "script.sh",
+            &format!("#!/bin/sh\ntouch '{}'\necho plan\n", marker.display()),
+        );
+        let mut refused = options(directory.path(), &script);
+        refused.script.push("apply".into());
+        let program = write_exe(directory.path(), "cidp.sh", "#!/bin/sh\necho plan\n");
+        assert_eq!(
+            format!("{:?}", run_with_program(&refused, &program)),
+            format!("{:?}", ExitCode::from(2))
+        );
+        let mut refused = options(directory.path(), &script);
+        refused.cidp_args.push("apply".into());
+        assert_eq!(
+            format!("{:?}", run_with_program(&refused, &program)),
+            format!("{:?}", ExitCode::from(2))
+        );
+        assert!(!marker.exists());
+        assert!(!refused.record.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn a_forge_change_during_the_walk_makes_the_sample_unstable_not_walk_false() {
+        let directory = tempfile::tempdir().unwrap();
+        // The script answers differently on its second read; the walk (cidp with --digests) ran before it.
+        let counter = directory.path().join("script-count");
+        let script = write_exe(
+            directory.path(),
+            "script.sh",
+            &format!(
+                "#!/bin/sh\ncount=$(cat '{}' 2>/dev/null || echo 0)\ncount=$((count + 1))\nprintf %s \"$count\" > '{}'\nprintf 'read%s\\n' \"$count\"\n",
+                counter.display(),
+                counter.display()
+            ),
+        );
+        let cidp = write_exe(
+            directory.path(),
+            "cidp.sh",
+            "#!/bin/sh\ncase \" $* \" in *--digests*) printf 'walk\\n' ;; *) printf 'read1\\n' ;; esac\n",
+        );
+        let mut with_walk = options(directory.path(), &script);
+        with_walk.digests = Some(directory.path().join("digests.json"));
+        let sample = run_sample(&with_walk, &cidp);
+        assert_eq!(sample["same"], json!("unstable"), "{sample}");
+        assert!(sample.get("walk_same").is_none(), "{sample}");
     }
 
     #[test]
