@@ -10,6 +10,8 @@
 //! * `moved-list`: the guard's list of moved repositories, one `destination source commit` line per `moved_from`.
 //! * `signed-push-list`: the guard's list, one `owner/repo scheme mode refs keys-list keys-dir` line per `signed_push`.
 //! * `shadow`: the script's `plan` against this program's `plan`, recorded; `--status` reads the record (the B5 exit rule).
+//! * `contexts FILE...`: the required pull-request status contexts of the given rendered workflow files, one per line
+//!   (the derivation `plan` uses for branch protection); notes on stderr; no declaration is read.
 //!
 //! With `--digests FILE`, `plan` and `apply` record each repository's digest after a successful run and read only
 //! the repositories it selects (new, changed, or expired); `--full` observes everything again. Without the flag the
@@ -85,6 +87,8 @@ enum Mode {
     SignedPushList,
     /// The shadow comparison: the script's plan against this program's plan, recorded (never fails its caller)
     Shadow,
+    /// The required pull-request contexts of rendered workflow files (one per line; notes on stderr)
+    Contexts,
 }
 
 #[derive(Parser, Debug)]
@@ -174,6 +178,9 @@ struct Cli {
     /// shadow: one argument for the cidp plan child, in order (values may start with `-`)
     #[arg(long = "cidp-arg", allow_hyphen_values = true, value_name = "ARG")]
     cidp_arg: Vec<String>,
+    /// contexts: the rendered workflow files to derive the required contexts from (at least one; fail closed)
+    #[arg(num_args = 1.., value_name = "FILE")]
+    files: Vec<PathBuf>,
     /// shadow: the script command line, after `--`
     #[arg(last = true, allow_hyphen_values = true, value_name = "SCRIPT")]
     script: Vec<String>,
@@ -186,6 +193,39 @@ fn fail(error: impl std::fmt::Display) -> ExitCode {
 
 fn read(path: &std::path::Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `contexts`: the required pull-request contexts of the given rendered workflow files, one per line on stdout,
+/// the derivation's notes on stderr. The file name in a note is the base name, as in `plan` (which reads
+/// `.forgejo/workflows/<file>`). Fail closed: no file, or an unreadable or non-UTF-8 file, is a non-zero exit
+/// and nothing is printed. A file that is not rendered by ccid yields only its note, as in `plan`.
+fn contexts_mode(files: &[PathBuf]) -> ExitCode {
+    if files.is_empty() {
+        eprintln!("cidp: contexts needs at least one FILE (fail closed)");
+        return ExitCode::from(2);
+    }
+    let mut workflows: Vec<(String, String)> = Vec::with_capacity(files.len());
+    for path in files {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match std::fs::read_to_string(path) {
+            Ok(text) => workflows.push((name, text)),
+            Err(e) => {
+                eprintln!("cidp: {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let (contexts, notes) = derive::rendered_pr_contexts(&workflows);
+    for note in &notes {
+        eprintln!("{note}");
+    }
+    for context in &contexts {
+        println!("{context}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -213,6 +253,14 @@ fn main() -> ExitCode {
             script: cli.script.clone(),
         };
         return shadow::run(&options);
+    }
+    // `contexts` reads only the files it is given: no declaration, no token, no forge (fail closed with no FILE).
+    if cli.mode == Mode::Contexts {
+        return contexts_mode(&cli.files);
+    }
+    if !cli.files.is_empty() {
+        eprintln!("cidp: FILE arguments belong to contexts");
+        return ExitCode::from(2);
     }
     // `--only` names a repository, and only for plan and apply: a shape
     // that is no `owner/repo` is a usage error (exit 2).
@@ -308,7 +356,7 @@ fn main() -> ExitCode {
         }
         Mode::Check => check_mode(&cli, &declaration),
         // Handled before the declaration is read; unreachable.
-        Mode::Shadow => ExitCode::from(2),
+        Mode::Shadow | Mode::Contexts => ExitCode::from(2),
         Mode::Plan => plan_mode(
             &cli,
             &declaration,
