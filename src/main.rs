@@ -398,7 +398,7 @@ fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan
     )));
     options.rotate = cli.rotate_hook_secrets;
     if !cli.only.is_empty() {
-        options.only = Some(cli.only.iter().cloned().collect());
+        options.only = Some(cli.only.clone());
     }
     options
 }

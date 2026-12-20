@@ -175,10 +175,10 @@ pub struct Options {
     /// selected repositories run through `observe_all` over this gate;
     /// when unset the serial path reads them (the walk-off behaviour).
     pub observe_concurrently: bool,
-    /// `--only`: reconcile only these `owner/repo` (matched by name, any case);
-    /// `None` is a full run. With it set, the organization steps, the probe
-    /// cache and the digests are neither consulted nor written.
-    pub only: Option<HashSet<String>>,
+    /// `--only`: reconcile only these `owner/repo` (matched by name, any case),
+    /// in the order given; `None` is a full run. With it set, the organization
+    /// steps, the probe cache and the digests are neither consulted nor written.
+    pub only: Option<Vec<String>>,
 }
 
 impl Options {
@@ -237,8 +237,11 @@ pub struct Planner<'a> {
     changed_repos: HashSet<String>,
     /// Repositories this run's budgets did not reach: not recorded.
     budget_stopped: HashSet<String>,
-    /// `--only`: the named repositories (lower case); `None` is a full run.
+    /// `--only`: the named repositories (lower case), for membership; `None` is a full run.
     only: Option<HashSet<String>>,
+    /// `--only`: the named repositories (lower case) in command-line order,
+    /// duplicates removed; absent names are reported in this order.
+    only_order: Vec<String>,
     /// The adaptive gate of this run's transport, when the run was built
     /// on one (used by the concurrent observer's dispatcher).
     gate: Option<Arc<crate::adaptive::Adaptive<Arc<dyn cidf::http::Http>>>>,
@@ -310,6 +313,18 @@ impl<'a> Planner<'a> {
         report: Report,
         options: Options,
     ) -> Self {
+        let only_order: Vec<String> = options.only.as_deref().map_or_else(Vec::new, |names| {
+            let mut seen: HashSet<String> = HashSet::new();
+            names
+                .iter()
+                .map(|n| n.to_lowercase())
+                .filter(|n| seen.insert(n.clone()))
+                .collect()
+        });
+        let only: Option<HashSet<String>> = options
+            .only
+            .as_ref()
+            .map(|_| only_order.iter().cloned().collect());
         let mut planner = Self {
             declaration,
             admin,
@@ -331,9 +346,8 @@ impl<'a> Planner<'a> {
             source: options.source.unwrap_or_else(crate::walk::source),
             walk_inputs: std::sync::OnceLock::new(),
             observe_concurrently: options.observe_concurrently,
-            only: options
-                .only
-                .map(|set| set.into_iter().map(|n| n.to_lowercase()).collect()),
+            only,
+            only_order,
             probes: BTreeMap::new(),
             observed: BTreeMap::new(),
             written: HashSet::new(),
@@ -486,6 +500,7 @@ impl<'a> Planner<'a> {
     fn select(
         &mut self,
         repos: &BTreeMap<String, RepositoryView>,
+        live_orgs: &BTreeMap<String, cidf::Organization>,
     ) -> Result<(HashSet<String>, BTreeMap<String, crate::walk::StoredEntry>)> {
         if !self.walk_on() {
             let selected: HashSet<String> = repos
@@ -494,7 +509,7 @@ impl<'a> Planner<'a> {
                 .cloned()
                 .collect();
             if self.observe_concurrently {
-                self.observe_selected(repos, &selected)?;
+                self.observe_selected(repos, &selected, live_orgs)?;
             }
             return Ok((selected, BTreeMap::new()));
         }
@@ -521,7 +536,7 @@ impl<'a> Planner<'a> {
         // Observe the selected repositories concurrently when asked; the
         // serial path leaves `observed` empty and reads in `run` below.
         if self.observe_concurrently {
-            self.observe_selected(repos, &selected)?;
+            self.observe_selected(repos, &selected, live_orgs)?;
         }
         Ok((selected, stored))
     }
@@ -547,6 +562,7 @@ impl<'a> Planner<'a> {
         &mut self,
         repos: &BTreeMap<String, RepositoryView>,
         selected: &HashSet<String>,
+        live_orgs: &BTreeMap<String, cidf::Organization>,
     ) -> Result<()> {
         let Some(gate) = self.gate.clone() else {
             return Ok(());
@@ -555,12 +571,10 @@ impl<'a> Planner<'a> {
             return Ok(());
         };
         // The owners first-party needs are the live organizations plus the
-        // personal namespaces; recomputed here from the declaration (the
-        // live set is the declared organizations that exist, checked in
-        // phase 1): an owner that is neither is never first-party.
-        let owners: HashSet<&str> = self
-            .declaration
-            .organizations
+        // personal namespaces, exactly the set the serial reconcile below
+        // counts (`run_repositories`): a named repository of a live but
+        // undeclared organization is probed here as there.
+        let owners: HashSet<&str> = live_orgs
             .keys()
             .map(String::as_str)
             .chain(
@@ -940,8 +954,13 @@ impl<'a> Planner<'a> {
                 continue;
             }
             if entry.create != Some(true) {
-                self.report
-                    .line(&obj! {"repository" => name, "state" => "absent"});
+                // With `--only` the absent line is held back: every absent named
+                // repository is reported in command-line order, declared and
+                // undeclared alike, in the block after `select` below.
+                if self.only.is_none() {
+                    self.report
+                        .line(&obj! {"repository" => name, "state" => "absent"});
+                }
                 continue;
             }
             match self.admin.probe_repository(&repo_id(name)?)? {
@@ -994,17 +1013,20 @@ impl<'a> Planner<'a> {
         // when its stored entry is older than the probe TTL. The concurrent observation (when on) runs now, before the
         // serial reconcile below, so that the per-repository lines keep the order of the script: visibility first, then
         // the history of the same repository.
-        let (selected, stored_digests) = self.select(&repos)?;
-        // Absent `--only` names: a declared one was reported above (or created);
-        // an undeclared one is reported here, in the order given.
-        if let Some(set) = &self.only {
-            for name in set.iter() {
-                if !repos.contains_key(name)
-                    && !self
-                        .declaration
-                        .repositories
-                        .keys()
-                        .any(|d| d.to_lowercase() == *name)
+        let (selected, stored_digests) = self.select(&repos, &live_orgs)?;
+        // Absent `--only` names, in command-line order, once: a declared one not
+        // created was held back above, an undeclared one is found here (a created
+        // or renamed one is in `repos` or already reported, with its refusal).
+        if self.only.is_some() {
+            let renamed: HashSet<&str> = self
+                .drift
+                .iter()
+                .filter(|d| d.kind == "renamed")
+                .filter_map(|d| d.fields.get("repository").and_then(Value::as_str))
+                .collect();
+            for name in &self.only_order {
+                if !renamed.contains(name.as_str())
+                    && !repos.keys().any(|r| r.to_lowercase() == *name)
                 {
                     self.report
                         .line(&obj! {"repository" => name, "state" => "absent"});

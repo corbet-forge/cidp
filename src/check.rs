@@ -93,13 +93,20 @@ pub trait LsRemote: Send + Sync {
 /// `<ssh-dir>/known_hosts`, no terminal prompt, stdin closed, a 90 second limit.
 pub struct GitLsRemote;
 
+/// One shell word: single-quoted, a `'` inside written `'\''` (close, escape, reopen), so a path with spaces or
+/// quotes stays one word when the shell parses `GIT_SSH_COMMAND`.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// The `GIT_SSH_COMMAND` of the production `git ls-remote`: the key of the kind in the directory, identities only,
-/// no prompt, strict host checking against the directory's `known_hosts`.
+/// no prompt, strict host checking against the directory's `known_hosts`. The key path and the known-hosts path are
+/// single-quoted, as git parses this command with a shell.
 fn ssh_command(kind: &str, ssh_dir: &Path) -> String {
     [
         "ssh".to_owned(),
         "-i".to_owned(),
-        format!("{}/{}", ssh_dir.display(), kind),
+        shell_quote(&ssh_dir.join(kind).display().to_string()),
         "-o".to_owned(),
         "IdentitiesOnly=yes".to_owned(),
         "-o".to_owned(),
@@ -107,7 +114,10 @@ fn ssh_command(kind: &str, ssh_dir: &Path) -> String {
         "-o".to_owned(),
         "StrictHostKeyChecking=yes".to_owned(),
         "-o".to_owned(),
-        format!("UserKnownHostsFile={}/known_hosts", ssh_dir.display()),
+        format!(
+            "UserKnownHostsFile={}",
+            shell_quote(&ssh_dir.join("known_hosts").display().to_string())
+        ),
     ]
     .join(" ")
 }
@@ -1143,7 +1153,7 @@ mod tests {
         // the production command's shape: the key of the kind, strict host checking, the known_hosts of the directory
         assert_eq!(
             ssh_command("gitlab", Path::new("/k")),
-            "ssh -i /k/gitlab -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/k/known_hosts"
+            "ssh -i '/k/gitlab' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/k/known_hosts'"
         );
         let denied = FakeLsRemote::new(128);
         let e = ssh_visibility("gitlab", "a/b", Path::new("/k"), &Opener(Err(404)), &denied)
@@ -1153,6 +1163,18 @@ mod tests {
             e.0,
             "Not public and not reachable with the repository key: gitlab/a/b"
         );
+    }
+
+    #[test]
+    fn the_production_ssh_command_quotes_the_key_and_known_hosts_paths() {
+        // a directory with a space and a single quote in its name: git parses `GIT_SSH_COMMAND` with a shell, so
+        // both paths stay one word each (a `'` written `'\\''`); the options are unchanged.
+        assert_eq!(
+            ssh_command("gitlab", Path::new("/tmp/my keys' dir")),
+            r"ssh -i '/tmp/my keys'\'' dir/gitlab' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/tmp/my keys'\'' dir/known_hosts'"
+        );
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("a'b"), r"'a'\''b'");
     }
 
     #[test]
