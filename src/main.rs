@@ -358,6 +358,21 @@ fn custom_forge_rules(cli: &Cli) -> Result<(), String> {
         }
         return Ok(());
     }
+    // A refused address is decided here, from the parsed text, before any token is read or any connection is tried.
+    let url = cli.forge_url.as_deref().unwrap_or_default();
+    match authority(url) {
+        None => {
+            return Err(format!(
+                "--forge-url has no usable host (user-info, a bad port or no https:// or http:// scheme): {url}"
+            ))
+        }
+        Some(a) if a.http && !is_loopback_host(&a.host) => {
+            return Err(format!(
+                "--forge-url {url}: plain http is only for a loopback forge, use https"
+            ))
+        }
+        Some(_) => {}
+    }
     if !cli.secrets_explicit && std::env::var_os("FORGE_STATE_SECRETS").is_some() {
         return Err("FORGE_STATE_SECRETS is ignored with --forge-url: the secrets of the public forge never follow to \
                     another forge; name --secrets DIR on the command line, or --secret-dir"
@@ -370,7 +385,6 @@ fn custom_forge_rules(cli: &Cli) -> Result<(), String> {
                     .into(),
             );
         }
-        let url = cli.forge_url.as_deref().unwrap_or_default();
         let host = authority(url).map(|a| a.host);
         match host {
             None => return Err(format!("--forge-url has no usable host to apply to: {url}")),

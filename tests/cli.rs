@@ -218,3 +218,26 @@ fn allow_apply_to_belongs_to_a_custom_forge() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("belongs to --forge-url"), "{stderr}");
 }
+
+#[test]
+fn a_refused_address_exits_at_once_before_any_connection() {
+    let started = std::time::Instant::now();
+    for url in [
+        "http://127.0.0.1:1@other.example",
+        "http://127.0.0.1:x@other.example/",
+        "http://other.example",
+        "ftp://other.example",
+        "https://other.example:80x",
+    ] {
+        let (code, stderr) = run_with_env(&["plan", "--forge-url", url], &[]);
+        assert_eq!(code, 2, "{url}: {stderr}");
+        assert!(
+            stderr.contains("no usable host")
+                || stderr.contains("plain http is only for a loopback"),
+            "{url}: {stderr}"
+        );
+        assert!(!stderr.contains("example-token"), "{stderr}");
+    }
+    // Decided from the text: no retry path, no network. The retry of a refused request took a minute.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
