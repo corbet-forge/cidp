@@ -15,7 +15,8 @@ slice, of `scripts/forge-state.py` of the infra repository; the declaration (`co
 change format.
 
 The workspace also holds `cfrgp`, cfrg's placement: the declared model of where each repository lives, its pure
-decisions and making the copies match it. It moved here from the cfrg repository with its history.
+decisions and making the copies match it. Beside it sits `cfrgnative`, the `cfrg native` command group and
+`cfrg rename`. Both moved here from the cfrg repository with their history.
 
 Status: pilot (`0.2.0`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
 tests carried over) and, read-only, against the live forge.
