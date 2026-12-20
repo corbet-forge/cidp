@@ -14,6 +14,9 @@ branch protections), teams, organization Actions secrets, system hooks and OAuth
 slice, of `scripts/forge-state.py` of the infra repository; the declaration (`configs/forge/forge-state.json`) does not
 change format.
 
+The workspace also holds `cfrgp`, cfrg's placement: the declared model of where each repository lives, its pure
+decisions and making the copies match it. It moved here from the cfrg repository with its history.
+
 Status: pilot (`0.2.0`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
 tests carried over) and, read-only, against the live forge.
 
