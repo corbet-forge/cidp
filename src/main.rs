@@ -9,6 +9,7 @@
 //! * `forbidden-list`: the forge guard's list, one `owner/repo commit` line per forbidden commit.
 //! * `moved-list`: the guard's list of moved repositories, one `destination source commit` line per `moved_from`.
 //! * `signed-push-list`: the guard's list, one `owner/repo scheme mode refs keys-list keys-dir` line per `signed_push`.
+//! * `shadow`: the script's `plan` against this program's `plan`, recorded; `--status` reads the record (the B5 exit rule).
 //!
 //! With `--digests FILE`, `plan` and `apply` record each repository's digest after a successful run and read only
 //! the repositories it selects (new, changed, or expired); `--full` observes everything again. Without the flag the
@@ -28,6 +29,7 @@ mod org_objects;
 mod plan;
 mod report;
 mod secrets;
+mod shadow;
 mod validate;
 mod verdict;
 mod walk;
@@ -80,6 +82,8 @@ enum Mode {
     MovedList,
     /// The forge guard's signed-push list: one `owner/repo scheme mode refs keys-list keys-dir` line per `signed_push`
     SignedPushList,
+    /// The shadow comparison: the script's plan against this program's plan, recorded (never fails its caller)
+    Shadow,
 }
 
 #[derive(Parser, Debug)]
@@ -135,6 +139,27 @@ struct Cli {
     /// again (new digests are still written)
     #[arg(long)]
     full: bool,
+    /// shadow: the record file to append one sample to
+    #[arg(long, value_name = "FILE")]
+    record: Option<PathBuf>,
+    /// shadow: read the record and print the exit rule (B5) instead of sampling
+    #[arg(long, value_name = "FILE")]
+    status: Option<PathBuf>,
+    /// shadow: the revision the sample describes
+    #[arg(long, value_name = "TEXT")]
+    revision: Option<String>,
+    /// shadow: the script's apply wrote something before this sample
+    #[arg(long = "after-changes")]
+    after_changes: bool,
+    /// shadow: the whole sample's deadline in seconds
+    #[arg(long = "limit-seconds", default_value_t = shadow::DEFAULT_LIMIT_SECONDS, value_name = "N")]
+    limit_seconds: u64,
+    /// shadow: one argument for the cidp plan child, in order (values may start with `-`)
+    #[arg(long = "cidp-arg", allow_hyphen_values = true, value_name = "ARG")]
+    cidp_arg: Vec<String>,
+    /// shadow: the script command line, after `--`
+    #[arg(last = true, allow_hyphen_values = true, value_name = "SCRIPT")]
+    script: Vec<String>,
 }
 
 fn fail(error: impl std::fmt::Display) -> ExitCode {
@@ -148,6 +173,21 @@ fn read(path: &std::path::Path) -> Result<String, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The shadow needs no token and no declaration of its own: it runs the
+    // script and this program's plan as children and records the verdict.
+    if cli.mode == Mode::Shadow {
+        let options = shadow::Options {
+            record: cli.record.clone(),
+            status: cli.status.clone(),
+            revision: cli.revision.clone(),
+            after_changes: cli.after_changes,
+            limit_seconds: cli.limit_seconds,
+            digests: cli.digests.clone(),
+            cidp_args: cli.cidp_arg.clone(),
+            script: cli.script.clone(),
+        };
+        return shadow::run(&options);
+    }
     // `--only` names a repository, and only for plan and apply: a shape
     // that is no `owner/repo` is a usage error (exit 2).
     if !cli.only.is_empty() {
@@ -241,6 +281,8 @@ fn main() -> ExitCode {
             )
         }
         Mode::Check => check_mode(&cli, &declaration),
+        // Handled before the declaration is read; unreachable.
+        Mode::Shadow => ExitCode::from(2),
         Mode::Plan => plan_mode(
             &cli,
             &declaration,
