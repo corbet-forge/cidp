@@ -55,7 +55,8 @@ mod tests_repos;
 #[cfg(test)]
 mod tests_walk;
 
-use clap::{Parser, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use declaration::{Declaration, Placement, DECLARATION, PLACEMENT};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -124,6 +125,22 @@ struct Cli {
     /// apply: send every declared hook's secret again (after a rotation of its file)
     #[arg(long)]
     rotate_hook_secrets: bool,
+    /// The forge to plan or apply against (default: the public forge). The forge token is sent to whatever address is
+    /// given here, so name only a forge that token belongs to. Plain `http` is accepted for a loopback address
+    /// only, so that a throwaway forge on this machine can be driven; every other address must be `https`.
+    #[arg(long, value_name = "URL", env = "FORGE_STATE_FORGE_URL")]
+    forge_url: Option<String>,
+    /// The file holding the token of the forge named by --forge-url (required with it: the token meant for the public
+    /// forge is never sent to another address)
+    #[arg(long, value_name = "FILE", env = "FORGE_STATE_FORGE_TOKEN_FILE")]
+    forge_token_file: Option<PathBuf>,
+    /// apply against a --forge-url that is not a loopback address: the exact host it may write to (a forge other
+    /// than a throwaway one on this machine is never written to by accident)
+    #[arg(long, value_name = "HOST")]
+    allow_apply_to: Option<String>,
+    /// Whether --secrets was given on the command line (set after parsing; the variable and the default do not count)
+    #[arg(skip)]
+    secrets_explicit: bool,
     /// A single-sign-on identity of the deployment: a login that is no account of the forge, so no organization,
     /// personal namespace or repository owner may carry it (repeatable)
     #[arg(long, value_name = "NAME")]
@@ -172,7 +189,16 @@ fn read(path: &std::path::Path) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let mut cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
+    cli.secrets_explicit = matches.value_source("secrets") == Some(ValueSource::CommandLine);
+    if let Err(message) = custom_forge_rules(&cli) {
+        eprintln!("cidp: {message}");
+        return ExitCode::from(2);
+    }
     // The shadow needs no token and no declaration of its own: it runs the
     // script and this program's plan as children and records the verdict.
     if cli.mode == Mode::Shadow {
@@ -299,17 +325,129 @@ type Transport = Arc<adaptive::Adaptive<Arc<dyn cidf::http::Http>>>;
 /// The one adaptive client of a run (a redirect is read as moved, never followed): an AIMD gate on requests
 /// in flight, no fixed pace. The forge and the token beside it.
 fn client(cli: &Cli) -> Result<(Transport, cidf::Forge, cidf::Token), String> {
-    let token = secrets::token(&cli.secrets, cli.token_dir.as_deref(), "forgejo")?;
+    let custom = custom_forge(cli.forge_url.as_deref());
+    let token = match (custom, cli.forge_token_file.as_deref()) {
+        (true, Some(file)) => secrets::token_file(file)?,
+        (true, None) => {
+            return Err("--forge-url names another forge: give its token with --forge-token-file; the token of the \
+                        public forge is never sent to another address"
+                .into())
+        }
+        (false, Some(_)) => return Err("--forge-token-file belongs to --forge-url".into()),
+        (false, None) => secrets::token(&cli.secrets, cli.token_dir.as_deref(), "forgejo")?,
+    };
     let client = cidf::http::Client::with(cidf::http::Settings {
         user_agent: format!("cidp/{}", env!("CARGO_PKG_VERSION")),
         timeout: Duration::from_secs(30),
         redirects: cidf::http::Redirects::None,
-        https_only: true,
+        https_only: !loopback_http(cli.forge_url.as_deref()),
         ..cidf::http::Settings::default()
     });
-    let forge = cidf::Forge::new(cidf::Kind::Forgejo, FORGE).map_err(|e| e.to_string())?;
+    let address = cli.forge_url.as_deref().unwrap_or(FORGE);
+    let forge = cidf::Forge::new(cidf::Kind::Forgejo, address).map_err(|e| e.to_string())?;
     let inner: Arc<dyn cidf::http::Http> = Arc::new(client);
     Ok((Arc::new(adaptive::Adaptive::new(inner)), forge, token))
+}
+
+/// What a run against another forge may and may not carry: never the secrets of the public forge by default, and an
+/// apply only to a loopback forge or to the host the caller names.
+fn custom_forge_rules(cli: &Cli) -> Result<(), String> {
+    if !custom_forge(cli.forge_url.as_deref()) {
+        if cli.allow_apply_to.is_some() {
+            return Err("--allow-apply-to belongs to --forge-url".into());
+        }
+        return Ok(());
+    }
+    if !cli.secrets_explicit && std::env::var_os("FORGE_STATE_SECRETS").is_some() {
+        return Err("FORGE_STATE_SECRETS is ignored with --forge-url: the secrets of the public forge never follow to \
+                    another forge; name --secrets DIR on the command line, or --secret-dir"
+            .into());
+    }
+    if cli.mode == Mode::Apply {
+        if !cli.secrets_explicit && cli.secret_dir.is_none() {
+            return Err(
+                "apply with --forge-url needs its own secrets: --secret-dir DIR or --secrets DIR"
+                    .into(),
+            );
+        }
+        let url = cli.forge_url.as_deref().unwrap_or_default();
+        let host = authority(url).map(|a| a.host);
+        match host {
+            None => return Err(format!("--forge-url has no usable host to apply to: {url}")),
+            Some(host) if is_loopback_host(&host) => {}
+            Some(host) => {
+                if cli
+                    .allow_apply_to
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                    != Some(host.as_str())
+                {
+                    return Err(format!(
+                        "apply to {host} is refused: it is not a loopback forge; name it with --allow-apply-to {host}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The scheme and the host (lower case, no port) of an address, `None` when it has user-info, a bad port or no host.
+struct Authority {
+    http: bool,
+    host: String,
+}
+
+fn authority(url: &str) -> Option<Authority> {
+    let (http, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        (false, url.strip_prefix("https://")?)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (inside, tail) = after.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            tail => Some(tail.strip_prefix(':')?),
+        };
+        (format!("[{inside}]"), port)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host.to_owned(), Some(port)),
+            None => (authority.to_owned(), None),
+        }
+    };
+    if host.is_empty()
+        || port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(Authority {
+        http,
+        host: host.to_ascii_lowercase(),
+    })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Whether `--forge-url` names a forge other than the compiled public one (a trailing slash does not make it another).
+fn custom_forge(url: Option<&str>) -> bool {
+    url.is_some_and(|u| u.trim_end_matches('/') != FORGE)
+}
+
+/// Plain `http` is allowed for a loopback forge only (a throwaway forge on this machine); anything else stays `https`.
+/// Decided on the parsed authority, never on a prefix of the text: no `@` (a user-info part would hide the real host),
+/// the host exactly `127.0.0.1`, `localhost` or `[::1]`, and a port made of digits only.
+fn loopback_http(url: Option<&str>) -> bool {
+    url.and_then(authority)
+        .is_some_and(|a| a.http && is_loopback_host(&a.host))
 }
 
 fn plan_mode(
@@ -534,5 +672,71 @@ mod exit_tests {
             code(Err(plan::Failure("the forge answered 500".into()))),
             format!("{:?}", ExitCode::from(1))
         );
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::{authority, custom_forge, is_loopback_host, loopback_http, FORGE};
+
+    #[test]
+    fn only_another_address_is_a_custom_forge() {
+        assert!(!custom_forge(None));
+        assert!(!custom_forge(Some(FORGE)));
+        assert!(!custom_forge(Some(&format!("{FORGE}/"))));
+        assert!(custom_forge(Some("http://127.0.0.1:3000")));
+        assert!(custom_forge(Some("https://example.invalid")));
+        // A look-alike of the public forge is another forge.
+        assert!(custom_forge(Some(&format!("{FORGE}.example.invalid"))));
+        assert!(custom_forge(Some(&format!("{FORGE}@example.invalid"))));
+    }
+
+    #[test]
+    fn plain_http_is_for_a_loopback_forge_only() {
+        for ok in [
+            "http://127.0.0.1:3000",
+            "http://localhost",
+            "http://localhost:8080/",
+            "http://[::1]:3000",
+            "http://[::1]",
+        ] {
+            assert!(loopback_http(Some(ok)), "{ok}");
+        }
+        for bad in [
+            "https://127.0.0.1:3000",
+            "http://example.invalid",
+            "http://127.0.0.1.example.invalid",
+            "http://localhost.example.invalid",
+            "http://127.0.0.1:x@attacker.example",
+            "http://127.0.0.1:x@attacker.example/",
+            "http://localhost@attacker.example",
+            "http://[::1]:1@attacker.example",
+            "http://127.0.0.1:3000x",
+            "http://127.0.0.1:",
+            "http://[::1",
+            "http://[::1]x",
+            "http://[::1]:",
+            "HTTP://LOCALHOST",
+            " http://localhost",
+            "http://",
+            "",
+        ] {
+            assert!(!loopback_http(Some(bad)), "{bad}");
+        }
+        assert!(!loopback_http(None));
+    }
+
+    #[test]
+    fn the_host_of_an_address_is_the_parsed_one() {
+        let host = |u: &str| authority(u).map(|a| a.host);
+        assert_eq!(
+            host("https://Forge.Example.invalid:8443/x"),
+            Some("forge.example.invalid".into())
+        );
+        assert_eq!(host("http://[::1]:3000/"), Some("[::1]".into()));
+        // A user-info part would hide the real host: no host at all.
+        assert_eq!(host("https://127.0.0.1@forge.example.invalid"), None);
+        assert_eq!(host("https://forge.example.invalid:80x"), None);
+        assert!(is_loopback_host("127.0.0.1") && !is_loopback_host("127.0.0.2"));
     }
 }

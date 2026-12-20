@@ -26,6 +26,17 @@ pub fn token(secrets: &Path, token_dir: Option<&Path>, forge: &str) -> Result<ci
                 .map_err(|_| format!("The {forge} token is not text"))?
         }
     };
+    one_value(&value, forge)
+}
+
+/// The token in the one file `path` (named for a forge other than the public one).
+pub fn token_file(path: &Path) -> Result<cidf::Token, String> {
+    let value = std::fs::read_to_string(path)
+        .map_err(|e| format!("The token of the named forge cannot be read: {e}"))?;
+    one_value(&value, "named forge")
+}
+
+fn one_value(value: &str, forge: &str) -> Result<cidf::Token, String> {
     let value = value.trim();
     if value.is_empty() || value.contains('\n') || value.contains(": ") {
         return Err(format!("The {forge} token is not one value"));

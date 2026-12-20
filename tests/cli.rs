@@ -114,3 +114,107 @@ fn apply_with_a_state_dir_without_a_token_publishes_a_failing_verdict_and_exits_
     // no stale verdict, no temporary left behind by a successful publish
     assert!(!state.join(".status.json.tmp").exists());
 }
+
+#[test]
+fn another_forge_needs_its_own_token_and_the_public_token_is_never_used_for_it() {
+    // No token file named: refused before any token read or request, although --token-dir exists as a path.
+    let (code, stderr) = run(&["plan", "--forge-url", "http://127.0.0.1:1"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("--forge-token-file"), "{stderr}");
+    // A token file without --forge-url belongs to nothing.
+    let (code, stderr) = run(&["plan", "--forge-token-file", "/nonexistent-token-file"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("belongs to --forge-url"), "{stderr}");
+}
+
+fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let temp = tempfile::tempdir().unwrap();
+    let declaration = temp.path().join("declaration.json");
+    let placement = temp.path().join("placement.json");
+    std::fs::write(
+        &declaration,
+        r#"{"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {}}"#,
+    )
+    .unwrap();
+    std::fs::write(&placement, r#"{"repositories": []}"#).unwrap();
+    let token = temp.path().join("token");
+    std::fs::write(&token, "example-token\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cidp"));
+    command
+        .args(args)
+        .args(["--declaration", declaration.to_str().unwrap()])
+        .args(["--placement", placement.to_str().unwrap()])
+        .args(["--forge-token-file", token.to_str().unwrap()])
+        .env_remove("FORGE_STATE_SECRETS");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn the_secrets_variable_of_the_public_forge_is_ignored_and_said_so_for_another_forge() {
+    let (code, stderr) = run_with_env(
+        &["plan", "--forge-url", "http://127.0.0.1:1"],
+        &[("FORGE_STATE_SECRETS", "/nonexistent-secrets")],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("FORGE_STATE_SECRETS is ignored"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_apply_to_another_forge_needs_its_own_secrets() {
+    let (code, stderr) = run_with_env(&["apply", "--forge-url", "http://127.0.0.1:1"], &[]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("--secret-dir DIR or --secrets DIR"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_apply_to_a_remote_forge_is_refused_unless_its_exact_host_is_named() {
+    let remote = [
+        "apply",
+        "--forge-url",
+        "https://forge.example.invalid",
+        "--secret-dir",
+        "/nonexistent-dir",
+    ];
+    let (code, stderr) = run_with_env(&remote, &[]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("--allow-apply-to forge.example.invalid"),
+        "{stderr}"
+    );
+    // Another host's name does not open it.
+    let mut other = remote.to_vec();
+    other.extend(["--allow-apply-to", "other.example.invalid"]);
+    let (code, stderr) = run_with_env(&other, &[]);
+    assert_eq!(code, 2, "{stderr}");
+    // A user-info address has no host to name.
+    let userinfo = [
+        "apply",
+        "--forge-url",
+        "https://127.0.0.1@forge.example.invalid",
+        "--secret-dir",
+        "/nonexistent-dir",
+    ];
+    let (code, stderr) = run_with_env(&userinfo, &[]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("no usable host"), "{stderr}");
+}
+
+#[test]
+fn allow_apply_to_belongs_to_a_custom_forge() {
+    let (code, stderr) = run_with_env(&["plan", "--allow-apply-to", "forge.example.invalid"], &[]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("belongs to --forge-url"), "{stderr}");
+}
