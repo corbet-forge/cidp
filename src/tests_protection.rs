@@ -123,7 +123,7 @@ fn forge_with_workflows() -> Arc<FakeForgejo> {
     fake.protection(
         "team/gate",
         json!({"rule_name": "main", "branch_name": "main", "enable_push": true, "apply_to_admins": true,
-               "enable_push_whitelist": true, "push_whitelist_usernames": ["julian-corbet"],
+               "enable_push_whitelist": true, "push_whitelist_usernames": ["alice"],
                "enable_status_check": true, "status_check_contexts": ["yard check"]}),
     );
     fake.protection(

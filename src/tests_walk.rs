@@ -55,7 +55,7 @@ fn scenario() -> (Arc<FakeForgejo>, Value) {
         true,
         json!({"has_actions": false, "default_branch": "main", "id": 5, "updated_at": "t1", "archived": true}),
     );
-    let mut d = json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
+    let mut d = json!({"schema": 1, "personal_namespaces": ["alice"],
         "organizations": {"team": {"id": 7, "visibility": "public"}},
         "repositories": {
             "team/ccid": {"visibility": "private", "settings": {"has_actions": true}},

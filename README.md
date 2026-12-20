@@ -28,14 +28,18 @@ tests carried over) and, read-only, against the live forge.
 | `check` | the ccid gate: the declaration, the ccid policy (`--settings`) and the live visibility agree on every location (Forgejo through the API; GitLab and Bitbucket anonymously and, with `--ssh-dir`, by `git ls-remote` over the repository key where a private repository cannot be read that way, otherwise through their API with a token, for Bitbucket one file per repository); one `visibility-parity` JSON line |
 
 ```text
-cidp validate                      # in an infra checkout: configs/forge/forge-state.json and placement.json
+cidp validate                      # in a checkout holding configs/forge/forge-state.json and placement.json
 cidp forbidden-list
 cidp moved-list
 cidp signed-push-list
-cidp plan --secrets ~/agents/knowledge/secrets [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...]
-cidp apply --secrets ~/agents/knowledge/secrets [--secret-dir DIR] [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...] [--rotate-hook-secrets]
+cidp plan --secrets SECRETS-DIR [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...]
+cidp apply --secrets SECRETS-DIR [--secret-dir DIR] [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...] [--rotate-hook-secrets]
 cidp check --settings FILE --token-dir DIR --ssh-dir DIR
 ```
+
+`--reserved-identity NAME` (every mode that validates; repeatable) names a single-sign-on login of the deployment that is no
+account of the forge: no organization, personal namespace or repository owner may carry it. Nothing is built in; the
+deployment names its own.
 
 `plan` and `apply` read the rendered workflows of the repositories whose protection they derive (one listing and one read per
 file, cached in `--state-dir` like the CI probe): `--protection-budget N` (default 400) and `--ci-probe-budget N` (default 160)

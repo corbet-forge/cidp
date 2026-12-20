@@ -224,17 +224,30 @@ fn check_moved_audience(
     Ok(())
 }
 
+/// The tests' deployment reserves one single-sign-on identity, `sso-alice`.
+#[cfg(test)]
 pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Result<()> {
+    validate_with(declaration, placement, &["sso-alice".to_owned()])
+}
+
+/// [`validate`] with the single-sign-on identities of the deployment (`--reserved-identity`): names that are only a
+/// login and never an account of the forge, so no organization, personal namespace or repository owner may take one.
+pub fn validate_with(
+    declaration: &Declaration,
+    placement: Option<&Placement>,
+    reserved: &[String],
+) -> Result<()> {
     if declaration.schema != 1 {
         return Err("Unsupported declaration schema".into());
     }
     let personal = &declaration.personal_namespaces;
     let (orgs, repos) = (&declaration.organizations, &declaration.repositories);
-    // The operator's personal account is the Forgejo user julian-corbet (the same name as on GitHub and GitLab);
-    // `richc` is only the single-sign-on identity, so neither may be an organization or own a repository here.
-    if orgs.contains_key("julian-corbet")
-        || orgs.contains_key("richc")
-        || personal.iter().any(|p| p == "richc")
+    // A personal namespace is a user of the forge, not an organization; a reserved identity (a single-sign-on login) is
+    // neither, so it may be no organization, no personal namespace and own no repository here.
+    if orgs
+        .keys()
+        .any(|o| personal.iter().any(|p| p == o) || reserved.iter().any(|r| r == o))
+        || personal.iter().any(|p| reserved.iter().any(|r| r == p))
     {
         return Err("Personal namespaces cannot be Forgejo organizations".into());
     }
@@ -341,9 +354,10 @@ pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Res
             return Err(format!("Invalid repository name: {name}"));
         }
         let owner = name.split('/').next().unwrap_or_default();
-        if owner == "richc" {
+        if reserved.iter().any(|r| r == owner) {
             return Err(format!(
-                "Forgejo personal repositories belong under julian-corbet: {name}"
+                "Forgejo personal repositories belong under {}: {name}",
+                personal.join(", ")
             ));
         }
         if !orgs.contains_key(owner) && !personal.iter().any(|p| p == owner) {

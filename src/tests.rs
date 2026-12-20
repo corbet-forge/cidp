@@ -21,7 +21,7 @@ type Case = (Box<dyn Fn(&mut Value)>, &'static str);
 type Named<'a> = (&'static str, Box<dyn Fn(&mut Value) + 'a>);
 
 pub(crate) fn declaration() -> Value {
-    json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
+    json!({"schema": 1, "personal_namespaces": ["alice"],
         "organizations": {"team": {"id": 7, "visibility": "public"}},
         "repositories": {
             "team/public": {"visibility": "public", "settings": {"has_wiki": true}},
@@ -65,11 +65,13 @@ fn the_test_declaration_is_valid_and_each_rule_refuses() {
             "undeclared owner",
         ),
         (
-            Box::new(|d| d["repositories"]["richc/x"] = json!({"visibility": "public"})),
-            "julian-corbet",
+            Box::new(|d| d["repositories"]["sso-alice/x"] = json!({"visibility": "public"})),
+            "alice",
         ),
         (
-            Box::new(|d| d["organizations"]["richc"] = json!({"id": 1, "visibility": "public"})),
+            Box::new(|d| {
+                d["organizations"]["sso-alice"] = json!({"id": 1, "visibility": "public"})
+            }),
             "Personal",
         ),
         (
@@ -90,7 +92,7 @@ fn the_test_declaration_is_valid_and_each_rule_refuses() {
         ),
         (
             Box::new(|d| {
-                d["repositories"]["julian-corbet/x"] = json!({"visibility": "public", "hooks": []})
+                d["repositories"]["alice/x"] = json!({"visibility": "public", "hooks": []})
             }),
             "cfrg serve",
         ),
@@ -156,7 +158,7 @@ fn the_placement_must_state_what_the_declaration_states() {
 #[test]
 fn creation_flags_and_owners() {
     let decl = |create: Value| {
-        json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
+        json!({"schema": 1, "personal_namespaces": ["alice"],
             "organizations": {"team": {"id": 7, "visibility": "public"}},
             "repositories": {"team/new": {"visibility": "private", "create": create, "settings": {"description": "new repo"}}}})
     };
@@ -167,7 +169,7 @@ fn creation_flags_and_owners() {
         refused(&decl(bad), "invalid type");
     }
     let mut d = decl(json!(true));
-    d["repositories"]["julian-corbet/new"] =
+    d["repositories"]["alice/new"] =
         json!({"visibility": "private", "create": true, "settings": {"description": "personal"}});
     refused(&d, "declared organization");
     let mut d = decl(json!(true));
@@ -354,8 +356,8 @@ fn organization_secret_rules() {
     let base = || {
         let mut d = declaration();
         d["org_actions_secrets"] = json!([
-            {"name": "SCCACHE_CI_ACCESS_KEY", "secret": "secrets/sccache-aws-ci.enc", "field": "aws_access_key_id", "organizations": "all"},
-            {"name": "CGSD_READ_KEY", "secret": "secrets/careervector-cgsd-read.enc", "organizations": ["team"]}]);
+            {"name": "CACHE_ACCESS_KEY", "secret": "secrets/cache-ci.enc", "field": "aws_access_key_id", "organizations": "all"},
+            {"name": "READ_KEY", "secret": "secrets/read-key.enc", "organizations": ["team"]}]);
         d
     };
     valid(&base());
@@ -377,7 +379,7 @@ fn organization_secret_rules() {
             "unknown field",
         ),
         (
-            Box::new(|d| d["org_actions_secrets"][1]["name"] = json!("SCCACHE_CI_ACCESS_KEY")),
+            Box::new(|d| d["org_actions_secrets"][1]["name"] = json!("CACHE_ACCESS_KEY")),
             "declared twice",
         ),
     ];
@@ -419,8 +421,8 @@ fn oauth_application_rules() {
 
 #[test]
 fn system_hook_rules() {
-    let hook = json!({"type": "forgejo", "url": "http://100.64.42.6:9811/hooks/downsync", "content_type": "json",
-        "events": ["action_run_success"], "branch_filter": "*", "active": true, "secret": "brain:downsync.yml:webhook_secret"});
+    let hook = json!({"type": "forgejo", "url": "http://192.0.2.7:9811/hooks/receiver", "content_type": "json",
+        "events": ["action_run_success"], "branch_filter": "*", "active": true, "secret": "brain:receiver.yml:webhook_secret"});
     let with = |patch: Value| {
         let mut h = hook.clone();
         for (k, v) in patch.as_object().unwrap() {
@@ -490,7 +492,7 @@ fn the_ci_flag_of_an_organization_is_only_ever_false() {
 fn refused_words_of_a_family_in_any_name_or_description() {
     let word = crate::validate::tests_word();
     let decl = |org_description: &str, repo: &str, repo_description: &str| {
-        json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
+        json!({"schema": 1, "personal_namespaces": ["alice"],
             "organizations": {"corbet-channels": {"id": 5, "visibility": "public", "description": org_description}},
             "repositories": {repo: {"visibility": "private", "settings": {"description": repo_description}}}})
     };
@@ -516,10 +518,8 @@ fn refused_words_of_a_family_in_any_name_or_description() {
     );
     valid(&decl("Outlets", "corbet-channels/chla", "apps"));
     // another family may carry the word
-    valid(
-        &json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
-        "organizations": {"team": {"id": 7, "visibility": "public", "description": word}}, "repositories": {}}),
-    );
+    valid(&json!({"schema": 1, "personal_namespaces": ["alice"],
+        "organizations": {"team": {"id": 7, "visibility": "public", "description": word}}, "repositories": {}}));
 }
 
 #[test]
@@ -720,7 +720,7 @@ pub(crate) fn create_declaration(create: bool, settings: Value) -> Value {
     if create {
         entry["create"] = json!(true);
     }
-    json!({"schema": 1, "personal_namespaces": ["julian-corbet"],
+    json!({"schema": 1, "personal_namespaces": ["alice"],
         "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {"team/new": entry}})
 }
 

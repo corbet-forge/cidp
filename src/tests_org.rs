@@ -69,7 +69,7 @@ fn secret_dir() -> tempfile::TempDir {
 fn secret_decl() -> Value {
     let mut d = plain_declaration();
     d["org_actions_secrets"] = json!([
-        {"name": "SCCACHE_CI_ACCESS_KEY", "secret": "secrets/c.enc", "field": "aws_access_key_id", "organizations": "all"},
+        {"name": "CACHE_ACCESS_KEY", "secret": "secrets/c.enc", "field": "aws_access_key_id", "organizations": "all"},
         {"name": "ONE_VALUE", "secret": "secrets/v.enc", "organizations": ["team"]}]);
     d
 }
@@ -83,7 +83,7 @@ fn a_team_is_created_limited_to_its_repository_then_nothing() {
     fake.team_json(
         json!({"id": 1, "_org": "team", "name": "Owners", "permission": "owner",
         "includes_all_repositories": true, "description": "", "units_map": {},
-        "_repos": ["public", "deploy"], "_members": ["julian-corbet"]}),
+        "_repos": ["public", "deploy"], "_members": ["alice"]}),
     );
     let (admin, editor) = pair(&fake);
     let decl = team_decl(Some(vec!["tester"]), vec!["deploy"]);
@@ -133,7 +133,7 @@ fn a_team_is_created_limited_to_its_repository_then_nothing() {
     // Owners untouched
     assert_eq!(
         fake.stored_team("team", "Owners").unwrap()["_members"],
-        json!(["julian-corbet"])
+        json!(["alice"])
     );
     let before = fake.writes().len();
     apply_with(&decl, &admin, &editor, Options::new(&[], None))
@@ -280,7 +280,7 @@ fn organization_secrets_are_created_once_then_nothing_and_rotation_is_explicit()
     let plan = apply_with(&decl, &admin, &editor, secrets_options(dir.path(), false));
     plan.result.as_ref().unwrap();
     assert_eq!(
-        fake.stored_org_secret("team", "SCCACHE_CI_ACCESS_KEY")
+        fake.stored_org_secret("team", "CACHE_ACCESS_KEY")
             .as_deref(),
         Some("field-aws_access_key_id-of-secrets/c.enc")
     );
@@ -364,7 +364,7 @@ fn organization_secret_rules_are_refused_by_validate() {
         "unknown field",
     );
     refused_secret(
-        |d| d["org_actions_secrets"][1]["name"] = json!("SCCACHE_CI_ACCESS_KEY"),
+        |d| d["org_actions_secrets"][1]["name"] = json!("CACHE_ACCESS_KEY"),
         "declared twice",
     );
     valid(&secret_decl());

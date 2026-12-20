@@ -439,7 +439,7 @@ mod branch_protections {
         editor
             .edit_branch_protection(&cidf::RepoId::parse("team/deploy").unwrap(), "main", &{
                 let mut e = cidf::BranchProtectionEdit::default();
-                e.set("push_whitelist_usernames", &json!(["julian-corbet"]))
+                e.set("push_whitelist_usernames", &json!(["alice"]))
                     .unwrap();
                 e.enable_push = Some(true);
                 e

@@ -17,8 +17,8 @@ fn plain_declaration() -> Value {
     d
 }
 
-const SYSTEM_URL: &str = "http://100.64.42.6:9811/hooks/downsync";
-const SYSTEM_SECRET: &str = "brain:downsync.yml:webhook_secret";
+const SYSTEM_URL: &str = "http://192.0.2.7:9811/hooks/receiver";
+const SYSTEM_SECRET: &str = "brain:receiver.yml:webhook_secret";
 
 pub(crate) fn system_declaration() -> Value {
     let mut decl = plain_declaration();
@@ -59,7 +59,7 @@ fn secret_dir() -> tempfile::TempDir {
         .unwrap();
     }
     std::fs::write(
-        dir.path().join("brain__downsync.yml__webhook_secret"),
+        dir.path().join("brain__receiver.yml__webhook_secret"),
         format!("s3cret-{SYSTEM_SECRET}\n"),
     )
     .unwrap();
