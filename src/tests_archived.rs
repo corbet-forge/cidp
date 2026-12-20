@@ -103,7 +103,7 @@ fn an_archived_repository_is_not_written_to_beyond_the_switch() {
         &fake,
         "team/public",
         false,
-        json!({"topics": ["other"], "archived": true}),
+        json!({"topics": ["other"], "archived": true, "has_actions": false}),
     );
     repo(&fake, "team/deploy", true, json!({}));
     let (admin, editor) = pair(&fake);
@@ -306,4 +306,94 @@ fn a_repository_declared_archived_gets_no_derived_correction_before_it_is_archiv
         .writes()
         .iter()
         .all(|w| !w.path.contains("branch_protections")));
+}
+
+/// Declared archived derives Actions off whatever `.ci/ccid.toml` says; an explicit `has_actions` still wins, and a
+/// repository that is not declared archived derives as before. The plan for the archived one (live Actions on) shows
+/// `has_actions` true->false and no `ci-dispatch` (turning Actions off never dispatches).
+#[test]
+fn declared_archived_derives_actions_off_whatever_ccid_toml_says() {
+    fn forge() -> (Arc<FakeForgejo>, Value) {
+        let fake = Arc::new(FakeForgejo::new());
+        fake.org("team", 7, "public");
+        repo(
+            &fake,
+            "team/public",
+            false,
+            json!({"has_actions": true, "default_branch": "main", "id": 1, "updated_at": "t1", "archived": false}),
+        );
+        repo(&fake, "team/deploy", true, json!({}));
+        fake.file("team/public", ".ci/ccid.toml");
+        fake.file("team/public", ".forgejo/workflows/ci.yml");
+        let mut d = declaration();
+        d["repositories"]["team/public"]["settings"] = json!({"has_wiki": true, "archived": true});
+        d["repositories"]["team/public"]
+            .as_object_mut()
+            .unwrap()
+            .remove("topics");
+        (fake, d)
+    }
+    // plan: has_actions true->false, no ci-dispatch, no probe, no writes
+    let (fake, d) = forge();
+    let (admin, _) = pair(&fake);
+    let plan = run(&d, &admin);
+    plan.result.as_ref().unwrap();
+    assert!(plan.out.lines().contains(
+        &json!({"repository": "team/public", "change": "settings", "to": {"has_actions": false}, "applied": false})
+    ));
+    assert!(!plan
+        .out
+        .lines()
+        .iter()
+        .any(|l| l["repository"] == "team/public"
+            && l["change"].as_str().unwrap().starts_with("ci-dispatch")));
+    assert!(fake.writes().is_empty());
+    assert!(fake
+        .reads()
+        .iter()
+        .all(|p| !p.starts_with("/repos/team/public/contents")));
+    // apply: the switch goes off before the archive lands
+    let (fake, d) = forge();
+    let (admin, editor) = pair(&fake);
+    apply_with(&d, &admin, &editor, options_with_secrets(&[], None))
+        .result
+        .unwrap();
+    assert_eq!(
+        fake.stored_repo("team/public").unwrap()["has_actions"],
+        false
+    );
+    assert_eq!(fake.stored_repo("team/public").unwrap()["archived"], true);
+    // an explicit `has_actions: true` wins over the derived off
+    let (fake, mut d) = forge();
+    d["repositories"]["team/public"]["settings"]["has_actions"] = json!(true);
+    let (admin, editor) = pair(&fake);
+    apply_with(&d, &admin, &editor, options_with_secrets(&[], None))
+        .result
+        .unwrap();
+    assert_eq!(
+        fake.stored_repo("team/public").unwrap()["has_actions"],
+        true
+    );
+    assert_eq!(fake.stored_repo("team/public").unwrap()["archived"], true);
+    // not declared archived: the derivation is unchanged (the ccid.toml keeps Actions on)
+    for archived in [None, Some(false)] {
+        let (fake, mut d) = forge();
+        match archived {
+            None => {
+                d["repositories"]["team/public"]["settings"] = json!({"has_wiki": true});
+            }
+            Some(_) => {
+                d["repositories"]["team/public"]["settings"]["archived"] = json!(false);
+            }
+        }
+        let (admin, editor) = pair(&fake);
+        apply_with(&d, &admin, &editor, options_with_secrets(&[], None))
+            .result
+            .unwrap();
+        assert_eq!(
+            fake.stored_repo("team/public").unwrap()["has_actions"],
+            true
+        );
+        assert_eq!(fake.stored_repo("team/public").unwrap()["archived"], false);
+    }
 }

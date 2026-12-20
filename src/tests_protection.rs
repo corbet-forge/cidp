@@ -155,6 +155,14 @@ fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
     )
 }
 
+fn dispatcher(fake: &Arc<FakeForgejo>) -> Box<dyn cidf::Api> {
+    cidf::connect(
+        Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+        Arc::new(crate::guard::NoVisibilityWrite(fake.clone())),
+        None,
+    )
+}
+
 /// `(changes, plan)` of a plan or an apply.
 fn go(decl: &Value, fake: &Arc<FakeForgejo>, apply: bool, options: Options) -> (u32, Plan) {
     let (admin, editor) = pair(fake);
@@ -163,7 +171,12 @@ fn go(decl: &Value, fake: &Arc<FakeForgejo>, apply: bool, options: Options) -> (
     validate(&d, None).unwrap();
     let report = Report::new(out.clone());
     let result = if apply {
-        Planner::with_editor(&d, &admin, &editor, report, options).run()
+        let api = dispatcher(fake);
+        Planner::with_editor(&d, &admin, &editor, report, options)
+            .with_dispatcher(Box::new(move |repo, dispatch| {
+                cidf::Api::dispatch_workflow(&*api, repo, dispatch)
+            }))
+            .run()
     } else {
         Planner::new(&d, &admin, report, options).run()
     };

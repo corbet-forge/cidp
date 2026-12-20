@@ -25,17 +25,49 @@ pub(crate) fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
     )
 }
 
+/// The dispatch client of an apply over `fake`: cidf's `connect` over the same guarded transport as the editor.
+pub(crate) fn dispatcher(fake: &Arc<FakeForgejo>) -> Box<dyn cidf::Api> {
+    cidf::connect(
+        Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+        Arc::new(crate::guard::NoVisibilityWrite(fake.clone())),
+        None,
+    )
+}
+
 pub(crate) fn apply_with(decl: &Value, admin: &Admin, editor: &Editor, options: Options) -> Plan {
+    apply_with_dispatcher(decl, admin, editor, None, options)
+}
+
+pub(crate) fn apply_with_dispatcher(
+    decl: &Value,
+    admin: &Admin,
+    editor: &Editor,
+    api: Option<&(dyn cidf::Api + Send + Sync)>,
+    options: Options,
+) -> Plan {
     let out = Buf::default();
     let d = parse(decl).unwrap();
     validate(&d, None).unwrap();
-    let result = Planner::with_editor(&d, admin, editor, Report::new(out.clone()), options).run();
+    let mut planner = Planner::with_editor(&d, admin, editor, Report::new(out.clone()), options);
+    if let Some(api) = api {
+        planner = planner.with_dispatcher(Box::new(move |repo, dispatch| {
+            api.dispatch_workflow(repo, dispatch)
+        }));
+    }
+    let result = planner.run();
     Plan { result, out }
 }
 
 fn apply(decl: &Value, fake: &Arc<FakeForgejo>) -> Plan {
     let (admin, editor) = pair(fake);
-    apply_with(decl, &admin, &editor, options_with_secrets(&[], None))
+    let api = dispatcher(fake);
+    apply_with_dispatcher(
+        decl,
+        &admin,
+        &editor,
+        Some(&*api),
+        options_with_secrets(&[], None),
+    )
 }
 
 /// No write of a run carries a visibility field, except the body that creates a repository.
@@ -361,10 +393,12 @@ fn patches(fake: &FakeForgejo) -> std::collections::BTreeMap<String, Value> {
 fn actions_are_switched_to_what_ccid_toml_says_without_any_declaration() {
     let fake = ci_apply_forge();
     let (admin, editor) = pair(&fake);
-    let plan = apply_with(
+    let api = dispatcher(&fake);
+    let plan = apply_with_dispatcher(
         &ci_declaration(json!({})),
         &admin,
         &editor,
+        Some(&*api),
         Options::new(&contributed(), None),
     );
     let (_, drift) = plan.result.unwrap();
@@ -380,12 +414,32 @@ fn actions_are_switched_to_what_ccid_toml_says_without_any_declaration() {
     );
     let kinds: Vec<&str> = drift.iter().map(|d| d.kind.as_str()).collect();
     assert_eq!(kinds, ["ci-missing", "ci-workflow-missing"]);
+    // turning Actions on for `a` dispatched its ci.yml once; `new` has no workflow to dispatch
+    let all_writes = fake.writes();
+    let dispatched: Vec<&Logged> = all_writes
+        .iter()
+        .filter(|w| w.path.contains("/dispatches"))
+        .collect();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(
+        (
+            dispatched[0].method,
+            dispatched[0].path.as_str(),
+            dispatched[0].body.clone()
+        ),
+        (
+            cidf::http::Method::Post,
+            "/repos/team/a/actions/workflows/ci.yml/dispatches",
+            Some(json!({"ref": "main"}))
+        )
+    );
     // converged: nothing more
     let before = fake.writes().len();
-    let plan = apply_with(
+    let plan = apply_with_dispatcher(
         &ci_declaration(json!({})),
         &admin,
         &editor,
+        Some(&*api),
         Options::new(&contributed(), None),
     );
     assert_eq!(plan.result.unwrap().0, 0);
@@ -569,6 +623,161 @@ fn a_run_cut_after_two_writes_is_finished_by_the_next_without_repeating() {
             .count(),
         1
     );
+}
+
+fn dispatch_forge(extra: Value, with_workflow: bool) -> Arc<FakeForgejo> {
+    let fake = Arc::new(FakeForgejo::new());
+    fake.org("team", 7, "public");
+    repo(&fake, "team/main", true, extra);
+    fake.file("team/main", ".ci/ccid.toml");
+    if with_workflow {
+        fake.file("team/main", ".forgejo/workflows/ci.yml");
+    }
+    fake
+}
+
+fn dispatches(fake: &FakeForgejo) -> Vec<Logged> {
+    fake.writes()
+        .into_iter()
+        .filter(|w| w.path.contains("/dispatches"))
+        .collect()
+}
+
+fn dispatch_decl(declared_on: bool) -> Value {
+    if declared_on {
+        ci_declaration(
+            json!({"team/main": {"visibility": "private", "settings": {"has_actions": true}}}),
+        )
+    } else {
+        ci_declaration(json!({}))
+    }
+}
+
+/// Turning Actions on dispatches ci.yml once on the default branch; a second, converged run dispatches nothing.
+#[test]
+fn turning_actions_on_dispatches_ci_yml_once() {
+    let fake = dispatch_forge(
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+        true,
+    );
+    let plan = apply(&dispatch_decl(false), &fake);
+    assert_eq!(plan.result.as_ref().unwrap().1.len(), 0);
+    let sent = dispatches(&fake);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].method, sent[0].path.as_str(), sent[0].body.clone()),
+        (
+            cidf::http::Method::Post,
+            "/repos/team/main/actions/workflows/ci.yml/dispatches",
+            Some(json!({"ref": "main"}))
+        )
+    );
+    assert!(plan.out.lines().contains(
+        &json!({"repository": "team/main", "change": "ci-dispatch", "ref": "main", "applied": true})
+    ));
+    let before = fake.writes().len();
+    assert_eq!(apply(&dispatch_decl(false), &fake).result.unwrap().0, 0);
+    assert_eq!(fake.writes().len(), before);
+    // a declared `has_actions: true` turning on dispatches too, and off never does
+    let fake = dispatch_forge(
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+        true,
+    );
+    apply(&dispatch_decl(true), &fake).result.unwrap();
+    assert_eq!(dispatches(&fake).len(), 1);
+    let fake = dispatch_forge(
+        json!({"has_actions": true, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+        true,
+    );
+    let mut decl = dispatch_decl(true);
+    decl["repositories"]["team/main"]["settings"]["has_actions"] = json!(false);
+    apply(&decl, &fake).result.unwrap();
+    assert!(dispatches(&fake).is_empty());
+}
+
+/// Plan records the would-be dispatch and calls nothing.
+#[test]
+fn plan_records_the_dispatch_and_calls_nothing() {
+    let fake = dispatch_forge(
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+        true,
+    );
+    let (admin, _) = pair(&fake);
+    let plan = run(&dispatch_decl(false), &admin);
+    plan.result.as_ref().unwrap();
+    assert!(plan.out.lines().contains(
+        &json!({"repository": "team/main", "change": "ci-dispatch", "ref": "main", "applied": false})
+    ));
+    assert!(fake.writes().is_empty());
+}
+
+/// No ci.yml on the default branch: the dispatch is skipped with a reason, and nothing is posted.
+#[test]
+fn a_missing_workflow_skips_the_dispatch_with_a_reason() {
+    let fake = dispatch_forge(
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+        false,
+    );
+    let plan = apply(&dispatch_decl(false), &fake);
+    plan.result.as_ref().unwrap();
+    assert!(dispatches(&fake).is_empty());
+    let skipped: Vec<Value> = plan
+        .out
+        .lines()
+        .into_iter()
+        .filter(|l| l["change"] == "ci-dispatch-skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["repository"], "team/main");
+    assert_eq!(skipped[0]["ref"], "main");
+    assert!(skipped[0]["reason"].as_str().unwrap().contains("ci.yml"));
+}
+
+/// A failed dispatch is a finding: the switch stays on, the run succeeds, and no `ci-dispatch` change is recorded.
+#[test]
+fn a_failed_dispatch_is_a_finding_not_a_failure() {
+    let fake = dispatch_forge(
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1"}),
+        true,
+    );
+    fake.failing("/repos/team/main/actions/workflows/ci.yml/dispatches", 422);
+    let plan = apply(&dispatch_decl(false), &fake);
+    let (_, drift) = plan.result.unwrap();
+    assert_eq!(
+        fake.stored_repo("team/main").unwrap()["has_actions"],
+        json!(true)
+    );
+    assert_eq!(
+        drift
+            .iter()
+            .map(|d| (d.kind.as_str(), d.fields.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            "ci-dispatch-failed",
+            serde_json::json!({"repository": "team/main", "ref": "main", "status": 422})
+                .as_object()
+                .unwrap()
+                .clone()
+        )]
+    );
+    assert!(!plan
+        .out
+        .lines()
+        .iter()
+        .any(|l| l["change"] == "ci-dispatch"));
+}
+
+/// Never for an archived repository or a mirror.
+#[test]
+fn archived_and_mirror_repositories_are_never_dispatched() {
+    for extra in [
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1", "archived": true}),
+        json!({"has_actions": false, "default_branch": "main", "id": 1, "updated_at": "t1", "mirror": true}),
+    ] {
+        let fake = dispatch_forge(extra, true);
+        apply(&dispatch_decl(false), &fake).result.unwrap();
+        assert!(dispatches(&fake).is_empty());
+    }
 }
 
 /// A declaration that states a visibility other than the live one is drift, and no apply write touches it.

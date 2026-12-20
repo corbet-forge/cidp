@@ -211,8 +211,9 @@ pub fn observe_one(
     let mut requests = 0u32;
     // The CI probe is taken exactly where the serial reconcile takes it:
     // for a first-party repository; an organization declared `"ci": false`
-    // gets the synthetic off state without any read.
-    let (ci, ci_entries, ci_spent) = if inputs.ci_off_org {
+    // or a repository declared `settings.archived: true` gets the synthetic
+    // off state without any read.
+    let (ci, ci_entries, ci_spent) = if inputs.ci_off_org || inputs.ci_off_archived {
         (
             Some(CiState {
                 ccid: false,

@@ -10,8 +10,8 @@ use crate::declaration::{Declaration, Visibility};
 use crate::obj;
 use crate::report::Report;
 use cidf::{
-    Admin, Editor, NewRepository, OrganizationEdit, PageRequest, Probe, RepoId, RepositoryEdit,
-    RepositoryView, StatusChecksEdit,
+    Admin, Editor, NewDispatch, NewRepository, OrganizationEdit, PageRequest, Probe, RepoId,
+    RepositoryEdit, RepositoryView, StatusChecksEdit,
 };
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,9 @@ pub(crate) struct ObservationInputs {
     /// The repository's organization is declared `"ci": false` (and it is
     /// not a mirror): the synthetic off state, no reads.
     pub(crate) ci_off_org: bool,
+    /// The repository is declared `settings.archived: true` (and it is not
+    /// a mirror): the synthetic off state, no reads.
+    pub(crate) ci_off_archived: bool,
     pub(crate) ci_budget: u32,
     pub(crate) protection_budget: u32,
     pub(crate) now: f64,
@@ -206,6 +209,10 @@ impl Options {
     }
 }
 
+/// The workflow dispatcher of apply: cidf's `Api::dispatch_workflow` over the same guarded transport as the editor.
+pub(crate) type Dispatcher<'a> =
+    Box<dyn Fn(&RepoId, &NewDispatch) -> std::result::Result<(), cidf::Error> + Send + Sync + 'a>;
+
 /// The plan of a declaration, or its application. A planner built with [`Planner::new`] holds no [`Editor`]: it has
 /// nothing to write with. One built with [`Planner::with_editor`] (apply mode, built on purpose) writes what the plan
 /// reports, each write read back.
@@ -213,6 +220,10 @@ pub struct Planner<'a> {
     pub(crate) declaration: &'a Declaration,
     pub(crate) admin: &'a Admin,
     pub(crate) editor: Option<&'a Editor>,
+    /// The workflow dispatcher of apply: the script's `POST .../actions/workflows/ci.yml/dispatches` (cidf's
+    /// `Api::dispatch_workflow` over the same guarded transport). A planner built by [`Planner::new`] holds none and
+    /// records the would-be dispatch instead, calling nothing.
+    pub(crate) dispatcher: Option<Dispatcher<'a>>,
     pub(crate) report: Report,
     contributed: HashSet<String>,
     state_dir: Option<PathBuf>,
@@ -233,6 +244,8 @@ pub struct Planner<'a> {
     observed: BTreeMap<String, crate::observe::Observed>,
     /// Repositories this run wrote to (apply), for the read-back digests.
     pub(crate) written: HashSet<String>,
+    /// Repositories this run already dispatched `ci.yml` for (the switch-on event fires at most one dispatch).
+    ci_dispatched: HashSet<String>,
     /// Repositories a change line was reported for in this run.
     changed_repos: HashSet<String>,
     /// Repositories this run's budgets did not reach: not recorded.
@@ -329,6 +342,7 @@ impl<'a> Planner<'a> {
             declaration,
             admin,
             editor: None,
+            dispatcher: None,
             report,
             contributed: options
                 .contributed
@@ -351,6 +365,7 @@ impl<'a> Planner<'a> {
             probes: BTreeMap::new(),
             observed: BTreeMap::new(),
             written: HashSet::new(),
+            ci_dispatched: HashSet::new(),
             changed_repos: HashSet::new(),
             budget_stopped: HashSet::new(),
             gate: None,
@@ -392,6 +407,12 @@ impl<'a> Planner<'a> {
         planner.editor = Some(editor);
         planner.apply = true;
         planner
+    }
+
+    /// Give this apply planner its workflow dispatcher (built over the same guarded transport as `editor`).
+    pub fn with_dispatcher(mut self, dispatcher: Dispatcher<'a>) -> Self {
+        self.dispatcher = Some(dispatcher);
+        self
     }
 
     pub(crate) fn change(&mut self, mut fields: Map<String, Value>) {
@@ -595,7 +616,14 @@ impl<'a> Planner<'a> {
             let ci_off_org = self.declaration.organizations.get(owner).and_then(|o| o.ci)
                 == Some(false)
                 && !repo.mirror;
-            let probe_ci = !ci_off_org && self.first_party(name, repo, &owners);
+            let ci_off_archived = self
+                .declaration
+                .repositories
+                .get(name)
+                .and_then(|r| r.setting("archived"))
+                == Some(&Value::Bool(true))
+                && !repo.mirror;
+            let probe_ci = !ci_off_org && !ci_off_archived && self.first_party(name, repo, &owners);
             let forbidden = self
                 .declaration
                 .repositories
@@ -621,6 +649,7 @@ impl<'a> Planner<'a> {
                 protection_skipped: self.protection_skipped(name),
                 probe_ci,
                 ci_off_org,
+                ci_off_archived,
                 ci_budget: self.budget,
                 protection_budget: self.protection_budget,
                 now: (self.now)(),
@@ -1088,7 +1117,9 @@ impl<'a> Planner<'a> {
         // CI is derived, not declared: Actions are on exactly where the default branch carries `.ci/ccid.toml`, and the
         // workflow ccid renders from it must be there too. A `settings.has_actions` in the declaration is an exception
         // that wins. An organization declared `"ci": false` (the archive: kept whole, fed into nothing) runs nothing:
-        // its repositories are not probed and get Actions off.
+        // its repositories are not probed and get Actions off. A repository declared `settings.archived: true` likewise
+        // derives Actions off whatever its ccid.toml says (archived means nothing runs there, and the forge takes the
+        // setting), without a probe; an explicit `has_actions` still wins over that derived off.
         let owners: HashSet<&str> = live_orgs
             .keys()
             .map(String::as_str)
@@ -1101,6 +1132,21 @@ impl<'a> Planner<'a> {
                 continue;
             }
             if self.walk_on() && !selected.contains(name) {
+                continue;
+            }
+            if declared_repos.get(name).and_then(|r| r.setting("archived"))
+                == Some(&Value::Bool(true))
+                && !repo.mirror
+            {
+                derived.insert(
+                    name.clone(),
+                    CiState {
+                        ccid: false,
+                        workflows: true,
+                        requests: 0,
+                        code: false,
+                    },
+                );
                 continue;
             }
             // archived ones too: the forge takes the setting on an archived repository, and nothing may run there
@@ -1408,6 +1454,7 @@ impl<'a> Planner<'a> {
         if diff.is_empty() {
             return Ok(());
         }
+        let mut converged = false;
         if let Some(editor) = self.editor {
             let id = repo_id(name)?;
             let mut edit = RepositoryEdit::default();
@@ -1425,11 +1472,77 @@ impl<'a> Planner<'a> {
             {
                 return Err(Failure::not_converged("Repository settings", name));
             }
+            converged = true;
             self.written.insert(name.to_owned());
         }
+        let turns_actions_on =
+            live.has_actions == Some(false) && diff.get("has_actions") == Some(&Value::Bool(true));
         self.change(
             obj! {"repository" => name, "change" => "settings", "to" => Value::Object(diff)},
         );
+        // Forgejo starts a workflow only for pushes after Actions is on, so a repository whose switch this run turns
+        // on would never run CI until its next push: dispatch its ci.yml once on the default branch. The switch is the
+        // event: off live -> on applied by this run, in apply (or the would-be dispatch recorded in plan), never on an
+        // archived repository or a mirror, and at most once per repository per run. A failed dispatch is a finding,
+        // not a failure: the switch stays on.
+        if !turns_actions_on || live.archived || live.mirror || self.ci_dispatched.contains(name) {
+            return Ok(());
+        }
+        self.ci_dispatched.insert(name.to_owned());
+        let branch = live.default_branch.clone();
+        if branch.is_empty() {
+            return Ok(());
+        }
+        let id = repo_id(name)?;
+        if self
+            .admin
+            .contents(&id, ".forgejo/workflows/ci.yml", &branch)?
+            .is_none()
+        {
+            self.change(obj! {
+                "repository" => name, "change" => "ci-dispatch-skipped", "ref" => branch,
+                "reason" => "no .forgejo/workflows/ci.yml on the default branch"
+            });
+            return Ok(());
+        }
+        if !self.apply {
+            self.change(obj! {"repository" => name, "change" => "ci-dispatch", "ref" => branch});
+            return Ok(());
+        }
+        // Only a converged switch dispatches: in apply this point is reached only after the read-back agreed.
+        if !converged {
+            return Ok(());
+        }
+        let dispatch = NewDispatch {
+            workflow: "ci.yml".to_owned(),
+            git_ref: branch.clone(),
+            inputs: Vec::new(),
+        };
+        let sent = match &self.dispatcher {
+            Some(dispatcher) => dispatcher(&id, &dispatch),
+            None => Ok(()),
+        };
+        match sent {
+            Ok(()) => {
+                self.written.insert(name.to_owned());
+                self.change(
+                    obj! {"repository" => name, "change" => "ci-dispatch", "ref" => branch},
+                );
+            }
+            Err(error) => {
+                let status = match error {
+                    cidf::Error::Status { status, .. } => Value::Number(status.into()),
+                    cidf::Error::Unauthorized => Value::Number(401.into()),
+                    cidf::Error::Forbidden(_) => Value::Number(403.into()),
+                    cidf::Error::RateLimited { .. } => Value::Number(429.into()),
+                    other => Value::String(other.to_string()),
+                };
+                self.found(
+                    "ci-dispatch-failed",
+                    obj! {"repository" => name, "ref" => branch, "status" => status},
+                );
+            }
+        }
         Ok(())
     }
 

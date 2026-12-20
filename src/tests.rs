@@ -1197,7 +1197,13 @@ fn probes_are_cached_by_updated_at_and_limited_per_run() {
     let first = contents(&fake);
     assert!(dir.path().join("ci-probes.json").is_file());
     go(&admin, 1010.0, None).result.unwrap();
-    assert_eq!(contents(&fake), first, "a second run reads nothing new");
+    // a cached CI probe is not re-read; the would-be ci-dispatch existence check for a repository whose switch plan
+    // would turn on (`a`, `new`) is made again, one read each, as it is in apply
+    assert_eq!(
+        contents(&fake),
+        first + 2,
+        "a second run reads no new probe"
+    );
     // a push to b: its probe and the listing of its root
     let (fake2, admin2) = {
         // a new forge for the changed `updated_at`, with the same cache directory

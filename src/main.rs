@@ -574,7 +574,7 @@ fn apply_mode(
     // the second guard under the typed bodies: no write but a repository's creation may carry a visibility field
     let http: Arc<dyn cidf::http::Http> = Arc::new(guard::NoVisibilityWrite(gate.clone()));
     let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
-    let editor = cidf::editor(forge.clone(), http, Some(token.clone()));
+    let editor = cidf::editor(forge.clone(), http.clone(), Some(token.clone()));
     let mut options = options(cli, None, placement);
     options.declaration_text = Some(declaration_text.to_owned());
     options.placement_text = Some(placement_text.to_owned());
@@ -590,13 +590,17 @@ fn apply_mode(
             )
         })
     };
+    let api: Box<dyn cidf::Api> = cidf::connect(forge.clone(), http.clone(), Some(token.clone()));
     let mut planner = plan::Planner::with_editor(
         declaration,
         &admin,
         &editor,
         report::Report::stdout(),
         options,
-    );
+    )
+    .with_dispatcher(Box::new(move |repo, dispatch| {
+        cidf::Api::dispatch_workflow(&*api, repo, dispatch)
+    }));
     planner = planner.with_gate(gate.clone(), admin_maker);
     exit_of(planner.run())
 }

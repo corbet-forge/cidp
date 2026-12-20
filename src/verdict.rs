@@ -49,6 +49,13 @@ pub(crate) fn describe(drift: &Drift) -> String {
         "private-history" | "forbidden-history" => format!("{what} contains forbidden commits"),
         "ci-workflow-missing" => format!("{what} is missing its CI workflow"),
         "ci-missing" => format!("{what} holds code but no .ci/ccid.toml: no build job runs"),
+        "ci-dispatch-failed" => format!(
+            "{what} had its Actions switched on but ci.yml could not be dispatched (status {})",
+            drift
+                .fields
+                .get("status")
+                .map_or_else(|| "None".to_owned(), |s| s.to_string())
+        ),
         "renamed" => {
             let refused = drift
                 .fields
@@ -235,7 +242,7 @@ pub(crate) fn advisory_apply(directory: PathBuf, prepared: Result<Prepared, Stri
         let http: std::sync::Arc<dyn cidf::http::Http> =
             std::sync::Arc::new(crate::guard::NoVisibilityWrite(gate.clone()));
         let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
-        let editor = cidf::editor(forge.clone(), http, Some(token.clone()));
+        let editor = cidf::editor(forge.clone(), http.clone(), Some(token.clone()));
         let admin_maker: std::sync::Arc<dyn Fn() -> cidf::Admin + Send + Sync> = {
             let forge = forge.clone();
             let gate = gate.clone();
@@ -248,8 +255,13 @@ pub(crate) fn advisory_apply(directory: PathBuf, prepared: Result<Prepared, Stri
                 )
             })
         };
+        let api: Box<dyn cidf::Api> =
+            cidf::connect(forge.clone(), http.clone(), Some(token.clone()));
         let mut planner =
-            Planner::with_editor(&declaration, &admin, &editor, Report::stdout(), options);
+            Planner::with_editor(&declaration, &admin, &editor, Report::stdout(), options)
+                .with_dispatcher(Box::new(move |repo, dispatch| {
+                    cidf::Api::dispatch_workflow(&*api, repo, dispatch)
+                }));
         planner = planner.with_gate(gate, admin_maker);
         planner.run().map(|(_, drift)| drift)
     })
@@ -303,15 +315,20 @@ mod tests {
             let forge = Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
             let guarded: Arc<dyn Http> = Arc::new(NoVisibilityWrite(http));
             let admin = administer(forge.clone(), guarded.clone(), None);
-            let editor = editor(forge.clone(), guarded, None);
+            let editor = editor(forge.clone(), guarded.clone(), None);
+            let api: Box<dyn cidf::Api> = cidf::connect(forge, guarded, None);
             let declaration = empty_declaration();
-            let mut planner = Planner::with_editor(
+            let planner = Planner::with_editor(
                 &declaration,
                 &admin,
                 &editor,
                 Report::new(std::io::sink()),
                 Options::new(&[], None),
-            );
+            )
+            .with_dispatcher(Box::new(move |repo, dispatch| {
+                cidf::Api::dispatch_workflow(&*api, repo, dispatch)
+            }));
+            let mut planner = planner;
             planner.run().map(|(_, drift)| drift)
         }
     }
@@ -431,6 +448,10 @@ mod tests {
             drift("ci-workflow-missing", obj! {"repository" => "team/new"}),
             drift("ci-missing", obj! {"repository" => "team/b"}),
             drift(
+                "ci-dispatch-failed",
+                obj! {"repository" => "team/new", "ref" => "main", "status" => 422},
+            ),
+            drift(
                 "renamed",
                 obj! {"repository" => "team/new", "refused" => "renamed to team/other"},
             ),
@@ -445,6 +466,7 @@ mod tests {
                 "team/old contains forbidden commits",
                 "team/new is missing its CI workflow",
                 "team/b holds code but no .ci/ccid.toml: no build job runs",
+                "team/new had its Actions switched on but ci.yml could not be dispatched (status 422)",
                 "team/new is absent: renamed to team/other",
             ]
         );
