@@ -32,8 +32,8 @@ cidp validate                      # in a checkout holding configs/forge/forge-s
 cidp forbidden-list
 cidp moved-list
 cidp signed-push-list
-cidp plan --secrets SECRETS-DIR [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...]
-cidp apply --secrets SECRETS-DIR [--secret-dir DIR] [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...] [--rotate-hook-secrets]
+cidp plan --secrets DIR [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...]
+cidp apply --secrets DIR [--secret-dir DIR] [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...] [--rotate-hook-secrets]
 cidp check --settings FILE --token-dir DIR --ssh-dir DIR
 ```
 

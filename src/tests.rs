@@ -422,7 +422,7 @@ fn oauth_application_rules() {
 #[test]
 fn system_hook_rules() {
     let hook = json!({"type": "forgejo", "url": "http://192.0.2.7:9811/hooks/receiver", "content_type": "json",
-        "events": ["action_run_success"], "branch_filter": "*", "active": true, "secret": "brain:receiver.yml:webhook_secret"});
+        "events": ["action_run_success"], "branch_filter": "*", "active": true, "secret": "brain:hooks.yml:signing_key"});
     let with = |patch: Value| {
         let mut h = hook.clone();
         for (k, v) in patch.as_object().unwrap() {
@@ -1279,4 +1279,18 @@ fn a_failure_of_the_forge_is_an_error_not_a_plan() {
     fake.failing("/repos/search", 500);
     let failure = run(&declaration(), &admin).result.unwrap_err();
     assert!(failure.0.contains("500"), "{failure}");
+}
+
+#[test]
+fn a_reserved_identity_is_what_the_deployment_names_and_nothing_is_built_in() {
+    let mut d = declaration();
+    d["repositories"]["sso-alice/x"] = json!({"visibility": "public"});
+    d["personal_namespaces"] = json!(["alice", "sso-alice"]);
+    let parsed = parse(&d).unwrap();
+    // No reserved identity: the name is an ordinary personal namespace.
+    crate::validate::validate_with(&parsed, None, &[]).unwrap();
+    // Named reserved: it may be neither a namespace nor an owner.
+    let message =
+        crate::validate::validate_with(&parsed, None, &["sso-alice".to_owned()]).unwrap_err();
+    assert!(message.contains("Personal namespaces"), "{message}");
 }

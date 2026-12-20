@@ -92,12 +92,8 @@ struct Cli {
     /// The native view of configs/forge/placement.json (default: that file's `native` key, in the current directory)
     #[arg(long)]
     placement: Option<PathBuf>,
-    /// The brain's secrets directory (forge API tokens)
-    #[arg(
-        long,
-        env = "FORGE_STATE_SECRETS",
-        default_value = "/solid/agents/knowledge/secrets"
-    )]
+    /// The directory of the sops secrets files (forge API tokens; the deployment passes it or sets FORGE_STATE_SECRETS)
+    #[arg(long, env = "FORGE_STATE_SECRETS", default_value = "secrets")]
     secrets: PathBuf,
     /// The forge API tokens as plain files named after the forge (instead of --secrets and sops)
     #[arg(long)]
