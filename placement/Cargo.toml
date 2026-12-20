@@ -17,9 +17,9 @@ name = "cidp-placement"
 path = "src/main.rs"
 
 [dependencies]
-pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7" }
+pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "0c062515e32116badda3a2ed589d644bee1dd7e7" }
 serde_json = { version = "1", features = ["preserve_order"] }
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "36aafb006e8080c02fe315a3be5a4c65912e1f56" }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "b94a11cad6c08270c1ea889272aa62dfaef7f8a6" }
 
 [dev-dependencies]
 tempfile = "3"
