@@ -365,7 +365,7 @@ dependencies = [
 [[package]]
 name = "cfrgu"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#f5fc8afb12556d75e118a4a225d7d1d9e34aa8fa"
+source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#cc89cb566554021c687eb809b041eb587a5e9f20"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -2433,7 +2433,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
