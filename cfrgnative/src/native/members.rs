@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn run(options: &Options) -> Result<()> {
     let apply = options.apply;
     let creds = super::creds::Creds::new(options.credentials_dir.clone());
-    let mut placement = creds.placement(&std::fs::read(&options.placement)?)?;
+    let mut placement = super::creds::placement(&creds, &std::fs::read(&options.placement)?)?;
     placement.validate()?;
     let mut io = creds.open(&options.state, apply)?;
     super::derive::apply(&creds, &mut placement, &mut io, None)?;

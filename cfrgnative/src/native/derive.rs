@@ -307,7 +307,7 @@ pub fn apply(
     let outcome: Outcome = resolve(placement, &listing, &organizations, &mut |s| {
         uses_lfs(io, &endpoint, s)
     })?;
-    creds.credentialed(placement, before);
+    super::creds::credentialed(creds, placement, before);
     let renames = follow_renames(io, placement, before);
     let mut rows = vec![json!({"state": "derived", "count": outcome.derived.len(),
         "repositories": outcome.derived, "skipped": outcome.skipped})];

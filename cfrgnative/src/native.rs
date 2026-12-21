@@ -167,7 +167,7 @@ fn resolve(options: &Options) -> Result<()> {
         return Err("Resolve is read-only".into());
     }
     let creds = creds::Creds::new(options.credentials_dir.clone());
-    let mut placement = creds.placement(&fs::read(&options.placement)?)?;
+    let mut placement = creds::placement(&creds, &fs::read(&options.placement)?)?;
     placement.validate()?;
     let mut io = creds.open(&options.state, false)?;
     for row in derive::apply(
@@ -251,7 +251,7 @@ pub fn rename(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
 
 fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
     let creds = creds::Creds::new(options.credentials_dir.clone());
-    let mut placement = creds.placement(&fs::read(&options.placement)?)?;
+    let mut placement = creds::placement(&creds, &fs::read(&options.placement)?)?;
     placement.validate()?;
     if options.apply
         && matches!(
