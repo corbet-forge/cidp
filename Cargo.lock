@@ -305,8 +305,8 @@ dependencies = [
 
 [[package]]
 name = "cfrgg"
-version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidg?branch=main#e033beeebb9fb563d3c47a49d76a7cca0c1aa48c"
+version = "0.5.6"
+source = "git+https://git.corbet.ch/corbet-forge/cidg?branch=main#3fbcce51102388f8f10e760e29332367e63a2da4"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -1864,7 +1864,7 @@ dependencies = [
 [[package]]
 name = "pyjson"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#77acec75975c4d55760ddfbc6ebe466e60ae5ee9"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#fd3a4f8ecf51f3f9bb7c7c2dacff03f0f44f4669"
 dependencies = [
  "serde_json",
 ]
@@ -2433,7 +2433,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.5.0",
+ "heck 0.4.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

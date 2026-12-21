@@ -1564,7 +1564,7 @@ impl<'a> Planner<'a> {
             Err(error) => {
                 let status = match error {
                     cidf::Error::Status { status, .. } => Value::Number(status.into()),
-                    cidf::Error::Unauthorized => Value::Number(401.into()),
+                    cidf::Error::Unauthorized(_) => Value::Number(401.into()),
                     cidf::Error::Forbidden(_) => Value::Number(403.into()),
                     cidf::Error::RateLimited { .. } => Value::Number(429.into()),
                     other => Value::String(other.to_string()),
