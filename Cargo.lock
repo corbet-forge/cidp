@@ -356,7 +356,7 @@ dependencies = [
  "cfrgf",
  "cfrgg",
  "cfrgl",
- "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=9ce9cb95c5ea2688d7e6f0859d548bab047781dd)",
+ "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidc?branch=main)",
  "serde",
  "serde_json",
  "tempfile",
@@ -584,17 +584,17 @@ dependencies = [
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd#0849b9721947eac943e121204a02129b6dd4bedd"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#41b3019f7a54baa096b3b3c7eb69050bdaac90e2"
 dependencies = [
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cqlt?rev=9ce9cb95c5ea2688d7e6f0859d548bab047781dd#9ce9cb95c5ea2688d7e6f0859d548bab047781dd"
+source = "git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd#0849b9721947eac943e121204a02129b6dd4bedd"
 dependencies = [
  "serde",
  "serde_json",

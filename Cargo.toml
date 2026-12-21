@@ -24,7 +24,7 @@ cfrgl = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
 pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
 cfrgf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
 cfrgg = { git = "https://git.corbet.ch/corbet-forge/cidg", branch = "main" }
-cqlt = { git = "https://git.corbet.ch/corbet-forge/cqlt", rev = "9ce9cb95c5ea2688d7e6f0859d548bab047781dd" }
+cqlt = { git = "https://git.corbet.ch/corbet-forge/cidc", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
