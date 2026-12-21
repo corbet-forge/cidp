@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "cbkt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02de9b2d45dd29b3c186ac7e21ce"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -280,11 +280,11 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfgj"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02de9b2d45dd29b3c186ac7e21ce"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
 dependencies = [
  "cfrgf",
  "cfrgl",
- "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
+ "cqlt",
  "forgejo-api",
  "serde_json",
 ]
@@ -292,12 +292,12 @@ dependencies = [
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02de9b2d45dd29b3c186ac7e21ce"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
 dependencies = [
  "cfrgl",
  "cidf",
  "clap",
- "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
+ "cqlt",
  "serde",
  "serde_json",
  "tempfile",
@@ -321,7 +321,7 @@ dependencies = [
 [[package]]
 name = "cfrgl"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#77acec75975c4d55760ddfbc6ebe466e60ae5ee9"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#fd3a4f8ecf51f3f9bb7c7c2dacff03f0f44f4669"
 dependencies = [
  "process-wrap",
  "serde_json",
@@ -356,7 +356,7 @@ dependencies = [
  "cfrgf",
  "cfrgg",
  "cfrgl",
- "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidc?branch=main)",
+ "cqlt",
  "serde",
  "serde_json",
  "tempfile",
@@ -365,22 +365,22 @@ dependencies = [
 [[package]]
 name = "cfrgu"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#485cdf66e56b42413988510266ebe867a4705a2b"
+source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#f5fc8afb12556d75e118a4a225d7d1d9e34aa8fa"
 dependencies = [
  "cfrgf",
  "cfrgl",
- "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
+ "cqlt",
  "serde",
 ]
 
 [[package]]
 name = "cghb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02de9b2d45dd29b3c186ac7e21ce"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
 dependencies = [
  "cfrgf",
  "cfrgl",
- "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
+ "cqlt",
  "octocrab",
  "secrecy",
  "serde",
@@ -390,7 +390,7 @@ dependencies = [
 [[package]]
 name = "cglb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02de9b2d45dd29b3c186ac7e21ce"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -425,12 +425,13 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02de9b2d45dd29b3c186ac7e21ce"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.11.3",
  "ureq",
 ]
@@ -589,16 +590,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
-]
-
-[[package]]
-name = "cqlt"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd#0849b9721947eac943e121204a02129b6dd4bedd"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -988,9 +979,9 @@ checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
 name = "gitlab"
-version = "0.1905.0"
+version = "0.1906.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9822ab17ec34380809fc318a4c7e9931487b00a415eb195c3fb2a8c48d862756"
+checksum = "be7d6e43687ec3e6f95b2608f70f585096606c6810a8be57146ad90a90593bba"
 dependencies = [
  "async-trait",
  "backtrace",
@@ -2114,7 +2105,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -2323,6 +2313,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
 ]
 
 [[package]]
