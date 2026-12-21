@@ -18,7 +18,7 @@ The workspace also holds `cfrgp`, cfrg's placement: the declared model of where 
 decisions and making the copies match it. Beside it sits `cfrgnative`, the `cfrg native` command group and
 `cfrg rename`. Both moved here from the cfrg repository with their history.
 
-Status: pilot (`0.2.0`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
+Status: pilot (`0.2.1`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
 tests carried over) and, read-only, against the live forge.
 
 | Mode | State |
@@ -82,7 +82,10 @@ of the infra repository; the file is written byte for byte as those wrote it.
 | `cidp-placement record-ids --placement FILE [--forget-missing] [--check] [--gitlab-base URL] [--bitbucket-base URL]` | records the live GitLab project and group ids and the Bitbucket uuids and project keys of the declared destinations (tokens `CFRG_GITLAB_TOKEN`, `CFRG_BITBUCKET_TOKEN`); `--forget-missing` nulls the id of a Bitbucket repository that is gone |
 
 `--placement` has no default: the caller names the file. `pyjson` (Python's JSON text) is taken from the library letter
-`cidl` as a git dependency on a published revision.
+`cidl` on its `main` branch, the same source as `cfrgl`.
+
+The `cidp` release (`v<version>`) publishes both `cidp` and `cidp-placement` as static Linux x86_64 binaries
+(`cidp-v<version>-x86_64-unknown-linux-musl` and `cidp-placement-v<version>-x86_64-unknown-linux-musl`).
 
 ## Build
 

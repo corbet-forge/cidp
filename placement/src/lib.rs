@@ -43,12 +43,19 @@ pub enum Command {
         bitbucket_base: String,
     },
     Help,
+    Version,
 }
 
 /// A command line that does not parse: the binary prints the message and the usage and exits 2.
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Command, String> {
     let mut args = args.into_iter();
     let sub = args.next().ok_or("no command given")?;
+    if matches!(sub.as_str(), "-h" | "--help" | "help") {
+        return Ok(Command::Help);
+    }
+    if matches!(sub.as_str(), "-V" | "--version") {
+        return Ok(Command::Version);
+    }
     let mut placement = None;
     let mut check = false;
     let mut forget_missing = false;
@@ -75,6 +82,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Com
         match name.as_str() {
             "--" => only_positional = true,
             "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
             "--placement" => placement = Some(value("--placement")?),
             "--check" => check = true,
             "--forget-missing" if sub == "record-ids" => forget_missing = true,
@@ -113,7 +121,6 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Com
                 bitbucket_base: bitbucket_base.unwrap_or_else(|| ids::BITBUCKET_BASE.to_owned()),
             })
         }
-        "-h" | "--help" | "help" => Ok(Command::Help),
         other => Err(format!("unknown command {other}")),
     }
 }

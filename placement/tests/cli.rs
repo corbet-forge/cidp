@@ -151,6 +151,31 @@ fn missing_files_fail_with_1_and_bad_usage_with_2() {
 }
 
 #[test]
+fn top_level_help_and_subcommand_help_exit_0_with_usage() {
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["help"],
+        vec!["apply-transfers", "--help"],
+    ] {
+        let out = bin().args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("cidp-placement"), "{args:?}: {stdout}");
+    }
+}
+
+#[test]
+fn version_flags_exit_0_and_print_the_version() {
+    let want = format!("cidp-placement {}\n", env!("CARGO_PKG_VERSION"));
+    for args in [vec!["--version"], vec!["-V"]] {
+        let out = bin().args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{args:?}");
+    }
+}
+
+#[test]
 fn record_ids_reads_from_the_given_bases() {
     // no destination is a gitlab or bitbucket one, so nothing is asked and nothing changes
     let dir = tempfile::tempdir().unwrap();

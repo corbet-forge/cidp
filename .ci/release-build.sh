@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The files of a cidp release, made by the release run (the tests ran on the commit):
-#   cidp   one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
-#          cidp-v<version>-x86_64-unknown-linux-musl. It runs git from PATH.
+#   cidp            one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
+#                   cidp-v<version>-x86_64-unknown-linux-musl. It runs git from PATH.
+#   cidp-placement  one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
+#                   cidp-placement-v<version>-x86_64-unknown-linux-musl.
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by the release run}"
@@ -44,15 +46,25 @@ if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
 fi
 export CC_x86_64_unknown_linux_musl
 
-grep -q "^version = \"$CIDR_RELEASE_VERSION\"$" "$work/Cargo.toml" || { echo "Cargo.toml does not say version $CIDR_RELEASE_VERSION" >&2; exit 1; }
+programs=(cidp:cidp cidp-placement:cidp-placement)
+for program in "${programs[@]}"; do
+  pkg=${program%%:*}
+  ver=$( (cd "$work" && cargo pkgid --locked -p "$pkg") )
+  ver=${ver##*[@#]}
+  [ "$ver" = "$CIDR_RELEASE_VERSION" ] || { echo "$pkg is $ver, not $CIDR_RELEASE_VERSION" >&2; exit 1; }
+done
 # The toolchain is part of what the checksum means: say which one made this file.
 rustc -vV >&2
 "$CC_x86_64_unknown_linux_musl" --version | head -n 1 >&2
 cd "$work"
-cargo build --locked --release --target "$target" --package cidp
-out="$CIDR_RELEASE_DIR/cidp-v${CIDR_RELEASE_VERSION}-$target"
-install -m 0755 "$CARGO_TARGET_DIR/$target/release/cidp" "$out"
-# A release binary must be static and carry no build path.
-file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
-if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
-env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }
+cargo build --locked --release --target "$target" -p cidp -p cidp-placement --bin cidp --bin cidp-placement
+for program in "${programs[@]}"; do
+  bin=${program##*:}
+  out="$CIDR_RELEASE_DIR/${bin}-v${CIDR_RELEASE_VERSION}-$target"
+  install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
+  # A release binary must be static and carry no build path.
+  file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
+  if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
+  env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }
+  env -i "$out" --version >/dev/null || { echo "$out does not report a version" >&2; exit 1; }
+done

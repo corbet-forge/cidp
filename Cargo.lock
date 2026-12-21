@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "cidp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cidf",
  "clap",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "cidp-placement"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "cidf",
  "pyjson",
@@ -2107,7 +2107,7 @@ dependencies = [
 [[package]]
 name = "pyjson"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=e37a9c5bb0fbf8a4944d8e11df810730127f07d3#e37a9c5bb0fbf8a4944d8e11df810730127f07d3"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#77acec75975c4d55760ddfbc6ebe466e60ae5ee9"
 dependencies = [
  "serde_json",
 ]

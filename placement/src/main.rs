@@ -15,6 +15,10 @@ fn run(command: Command) -> Result<i32> {
             println!("{USAGE}");
             Ok(0)
         }
+        Command::Version => {
+            println!("cidp-placement {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         Command::ApplyTransfers {
             placement,
             check,

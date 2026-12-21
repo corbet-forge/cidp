@@ -1,6 +1,6 @@
 [package]
 name = "cidp-placement"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.85"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
@@ -17,7 +17,7 @@ name = "cidp-placement"
 path = "src/main.rs"
 
 [dependencies]
-pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "e37a9c5bb0fbf8a4944d8e11df810730127f07d3" }
+pyjson.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
 
