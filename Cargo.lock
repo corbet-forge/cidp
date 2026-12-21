@@ -290,7 +290,7 @@ source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02
 dependencies = [
  "cfrgf",
  "cfrgl",
- "cqlt",
+ "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
  "forgejo-api",
  "serde_json",
 ]
@@ -321,7 +321,7 @@ dependencies = [
  "cfrgl",
  "cidf",
  "clap",
- "cqlt",
+ "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
  "serde",
  "serde_json",
  "tempfile",
@@ -401,7 +401,7 @@ dependencies = [
  "cfrgf",
  "cfrgg",
  "cfrgl",
- "cqlt",
+ "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=9ce9cb95c5ea2688d7e6f0859d548bab047781dd)",
  "serde",
  "serde_json",
  "tempfile",
@@ -414,7 +414,7 @@ source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#485cdf66e56b42
 dependencies = [
  "cfrgf",
  "cfrgl",
- "cqlt",
+ "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
  "serde",
 ]
 
@@ -425,7 +425,7 @@ source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#7914133b63bb02
 dependencies = [
  "cfrgf",
  "cfrgl",
- "cqlt",
+ "cqlt 0.1.0 (git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd)",
  "octocrab",
  "secrecy",
  "serde",
@@ -631,6 +631,16 @@ dependencies = [
 name = "cqlt"
 version = "0.1.0"
 source = "git+https://git.corbet.ch/corbet-forge/cqlt?rev=0849b9721947eac943e121204a02129b6dd4bedd#0849b9721947eac943e121204a02129b6dd4bedd"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "cqlt"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-forge/cqlt?rev=9ce9cb95c5ea2688d7e6f0859d548bab047781dd#9ce9cb95c5ea2688d7e6f0859d548bab047781dd"
 dependencies = [
  "serde",
  "serde_json",
@@ -2097,7 +2107,7 @@ dependencies = [
 [[package]]
 name = "pyjson"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=0c062515e32116badda3a2ed589d644bee1dd7e7#0c062515e32116badda3a2ed589d644bee1dd7e7"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=e37a9c5bb0fbf8a4944d8e11df810730127f07d3#e37a9c5bb0fbf8a4944d8e11df810730127f07d3"
 dependencies = [
  "serde_json",
 ]
