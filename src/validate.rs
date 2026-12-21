@@ -242,6 +242,20 @@ pub fn validate_with(
     }
     let personal = &declaration.personal_namespaces;
     let (orgs, repos) = (&declaration.organizations, &declaration.repositories);
+    if let Some(priority) = &declaration.priority_orgs {
+        // `null` arrives here as a value (the field keeps what was written) and
+        // is not an array, like every other non-list shape.
+        let invalid =
+            || "priority_orgs must be a list of distinct declared organizations".to_owned();
+        let list = priority.as_array().ok_or_else(invalid)?;
+        let mut seen = HashSet::new();
+        for org in list {
+            let org = org.as_str().ok_or_else(invalid)?;
+            if !orgs.contains_key(org) || !seen.insert(org) {
+                return Err(invalid());
+            }
+        }
+    }
     // A personal namespace is a user of the forge, not an organization; a reserved identity (a single-sign-on login) is
     // neither, so it may be no organization, no personal namespace and own no repository here.
     if orgs

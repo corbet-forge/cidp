@@ -2,8 +2,8 @@
 
 **Source:** cut from infra `scripts/forge-state.py` at `b5e4c2782e` (the declaration format at that cut), plus these later
 changes of the source, each with its own tests carried over: `moved_from` (`f399cdc425`), its case fix, the placement path of a
-copy rule matched in any letter case (`dc2a74e2bc`), `derived_protection` (`c33ecd0b02`), `signed_push` (`d3bc3d8f09`) and the
-`archived` setting (`e61d63021c`).
+copy rule matched in any letter case (`dc2a74e2bc`), `derived_protection` (`c33ecd0b02`), `signed_push` (`d3bc3d8f09`), the
+`archived` setting (`e61d63021c`), `ci-dispatch` (and `archived` deriving Actions off), and `priority_orgs`.
 
 <!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
 **Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).

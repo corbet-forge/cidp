@@ -480,6 +480,27 @@ fn team_rules() {
 }
 
 #[test]
+fn priority_orgs_are_declared_organizations() {
+    let with = |value: Value| {
+        let mut d = declaration();
+        d["priority_orgs"] = value;
+        d
+    };
+    valid(&declaration());
+    valid(&with(json!([])));
+    valid(&with(json!(["team"])));
+    for bad in [
+        json!(["nobody"]),
+        json!("team"),
+        json!(["team", "team"]),
+        json!([7]),
+        Value::Null,
+    ] {
+        refused(&with(bad), "priority_orgs");
+    }
+}
+
+#[test]
 fn the_ci_flag_of_an_organization_is_only_ever_false() {
     let mut d = declaration();
     d["organizations"]["team"]["ci"] = json!(false);

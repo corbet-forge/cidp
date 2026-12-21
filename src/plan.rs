@@ -606,7 +606,11 @@ impl<'a> Planner<'a> {
             )
             .collect();
         let mut items = Vec::new();
-        let mut ci_left = self.budget;
+        let mut ci_left = if self.only.is_some() {
+            u32::MAX
+        } else {
+            self.budget
+        };
         for name in repos.keys() {
             if !selected.contains(name) {
                 continue;
@@ -635,11 +639,11 @@ impl<'a> Planner<'a> {
             let key = repo.id.map_or_else(|| name.clone(), |id| id.to_string());
             let cached = self.only.is_none()
                 && matches!(self.probes.get(&key), Some(Probed::Ci(seen)) if seen.code.is_some() && seen.at == repo.updated_at && (self.now)() - seen.time < CI_PROBE_TTL);
-            if probe_ci && !cached && ci_left < 2 {
+            if probe_ci && !cached && self.only.is_none() && ci_left < 2 {
                 self.budget_stopped.insert(name.clone());
                 continue;
             }
-            if probe_ci && !cached {
+            if probe_ci && !cached && self.only.is_none() {
                 ci_left -= 2;
             }
             items.push(crate::plan::ObservationInputs {
@@ -650,8 +654,16 @@ impl<'a> Planner<'a> {
                 probe_ci,
                 ci_off_org,
                 ci_off_archived,
-                ci_budget: self.budget,
-                protection_budget: self.protection_budget,
+                ci_budget: if self.only.is_some() {
+                    u32::MAX
+                } else {
+                    self.budget
+                },
+                protection_budget: if self.only.is_some() {
+                    u32::MAX
+                } else {
+                    self.protection_budget
+                },
                 now: (self.now)(),
                 probes_snapshot: if self.only.is_some() {
                     BTreeMap::new()
@@ -664,8 +676,16 @@ impl<'a> Planner<'a> {
             &gate,
             &move || (admin_maker)(),
             items,
-            self.budget,
-            self.protection_budget,
+            if self.only.is_some() {
+                u32::MAX
+            } else {
+                self.budget
+            },
+            if self.only.is_some() {
+                u32::MAX
+            } else {
+                self.protection_budget
+            },
         )?;
         // Merge probe entries serially, before save_probes.
         for obs in observed.values() {
@@ -1125,7 +1145,11 @@ impl<'a> Planner<'a> {
             .map(String::as_str)
             .chain(personal.iter().copied())
             .collect();
-        let mut budget = self.budget;
+        let mut budget = if self.only.is_some() {
+            u32::MAX
+        } else {
+            self.budget
+        };
         let mut derived: BTreeMap<String, CiState> = BTreeMap::new();
         for (name, repo) in &repos {
             if self.only.is_some() && !self.only_named(name) {
@@ -1177,7 +1201,9 @@ impl<'a> Planner<'a> {
                 self.budget_stopped.insert(name.clone());
                 continue;
             };
-            budget -= state.requests;
+            if self.only.is_none() {
+                budget -= state.requests;
+            }
             derived.insert(name.clone(), state);
         }
         self.save_probes();
@@ -1287,9 +1313,15 @@ impl<'a> Planner<'a> {
             repo,
             &self.probes,
             (self.now)(),
-            self.protection_budget,
+            if self.only.is_some() {
+                u32::MAX
+            } else {
+                self.protection_budget
+            },
         )?;
-        self.protection_budget -= spent;
+        if self.only.is_none() {
+            self.protection_budget -= spent;
+        }
         for (key, value) in entries {
             self.probes.insert(key, value);
         }

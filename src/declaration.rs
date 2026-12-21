@@ -54,6 +54,10 @@ pub struct Declaration {
     pub system_hooks: Vec<Hook>,
     #[serde(default)]
     pub oauth2_applications: Vec<OAuthApp>,
+    /// Organizations whose dispatched CI runs rank above other dispatches; reconciled with nothing on Forgejo.
+    /// Kept as the value written so `validate` checks the exact rule (list of distinct declared organizations).
+    #[serde(default, deserialize_with = "present")]
+    pub priority_orgs: Option<Value>,
 }
 
 impl Repo {
