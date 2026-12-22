@@ -11,7 +11,7 @@ keywords = ["forge", "forgejo", "declarative", "reconcile"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace]
-members = ["placement", "cfrgp", "cfrgnative"]
+members = ["contexts", "placement", "cfrgp", "cfrgnative"]
 
 [workspace.package]
 edition = "2021"
@@ -54,6 +54,7 @@ path = "src/main.rs"
 [dependencies]
 # cidf follows main, as cfrgf (and cfrgg) do for the cfrgp member: a rev pin is another source to cargo, so a second cidf.
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
+cidp-contexts = { path = "contexts" }
 clap = { version = "4.5", features = ["derive", "env"] }
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"

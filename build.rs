@@ -1,4 +1,4 @@
-//! Hashes every `src/**/*.rs` file (in path order) and `Cargo.lock` into
+//! Hashes every `src/**/*.rs` and `contexts/src/**/*.rs` file (in path order) and `Cargo.lock` into
 //! `CIDP_SOURCE`, so any change of this program's source selects every
 //! repository once. No git: it works in a published or Nix build.
 
@@ -21,10 +21,12 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=contexts/src");
     println!("cargo:rerun-if-changed=Cargo.lock");
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let mut files = Vec::new();
     collect(&root.join("src"), &mut files);
+    collect(&root.join("contexts/src"), &mut files);
     files.sort();
     let mut hasher = Sha256::new();
     for file in &files {
