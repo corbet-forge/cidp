@@ -97,8 +97,10 @@ The `cidp` release (`v<version>`) publishes both `cidp` and `cidp-placement` as 
 
 ## Build
 
-`cidf` is a git dependency on a published revision (`Cargo.toml`); to build against a local cidf checkout, add a
-`[patch."https://git.corbet.ch/corbet-forge/cidf"]` table in a config file that is not committed.
+The sibling letters (`cidc`, `cidf`, `cidg`, `cidk`, `cidl`, `cidu`) are git dependencies on each repository's `main`
+branch (`branch = "main"` in the manifests); `Cargo.lock` holds the commit a build with `--locked` takes. To build against a
+local checkout of one, add a `[patch."https://git.corbet.ch/corbet-forge/cidf"]` table (or the sibling's address) in a config
+file that is not committed.
 
 ```text
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
