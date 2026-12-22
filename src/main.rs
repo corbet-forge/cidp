@@ -30,6 +30,7 @@ mod observe;
 mod org_objects;
 mod plan;
 mod report;
+mod runners;
 mod secrets;
 mod shadow;
 mod validate;
@@ -91,6 +92,8 @@ enum Mode {
     Shadow,
     /// The required pull-request contexts of rendered workflow files (one per line; notes on stderr)
     Contexts,
+    /// The leftover rows of offline ephemeral runners: printed, and removed only with --remove (needs --state-dir)
+    Runners,
 }
 
 #[derive(Parser, Debug)]
@@ -162,6 +165,12 @@ struct Cli {
     /// again (new digests are still written)
     #[arg(long)]
     full: bool,
+    /// runners: remove the rows instead of only printing them
+    #[arg(long)]
+    remove: bool,
+    /// runners: how long a row must have been seen offline, longer than any job may run
+    #[arg(long, default_value_t = 24, value_name = "HOURS")]
+    offline_hours: u32,
     /// shadow: the record file to append one sample to
     #[arg(long, value_name = "FILE")]
     record: Option<PathBuf>,
@@ -269,6 +278,14 @@ fn main() -> ExitCode {
         eprintln!("cidp: FILE arguments belong to contexts");
         return ExitCode::from(2);
     }
+    if cli.remove && cli.mode != Mode::Runners {
+        eprintln!("cidp: --remove belongs to runners");
+        return ExitCode::from(2);
+    }
+    // The sweep of runner rows reads the forge alone: no declaration says which runners there are.
+    if cli.mode == Mode::Runners {
+        return runners_mode(&cli);
+    }
     // `--only` names a repository, and only for plan and apply: a shape
     // that is no `owner/repo` is a usage error (exit 2).
     if !cli.only.is_empty() {
@@ -363,7 +380,7 @@ fn main() -> ExitCode {
         }
         Mode::Check => check_mode(&cli, &declaration),
         // Handled before the declaration is read; unreachable.
-        Mode::Shadow | Mode::Contexts => ExitCode::from(2),
+        Mode::Shadow | Mode::Contexts | Mode::Runners => ExitCode::from(2),
         Mode::Plan => plan_mode(
             &cli,
             &declaration,
@@ -433,7 +450,7 @@ fn custom_forge_rules(cli: &Cli) -> Result<(), String> {
                     another forge; name --secrets DIR on the command line, or --secret-dir"
             .into());
     }
-    if cli.mode == Mode::Apply {
+    if cli.mode == Mode::Apply || (cli.mode == Mode::Runners && cli.remove) {
         if !cli.secrets_explicit && cli.secret_dir.is_none() {
             return Err(
                 "apply with --forge-url needs its own secrets: --secret-dir DIR or --secrets DIR"
@@ -610,6 +627,41 @@ fn apply_mode(
     }));
     planner = planner.with_gate(gate.clone(), admin_maker);
     exit_of(planner.run())
+}
+
+/// `runners`: the leftover runner rows, printed or, with `--remove`, removed.
+fn runners_mode(cli: &Cli) -> ExitCode {
+    let Some(state_dir) = &cli.state_dir else {
+        eprintln!("cidp: runners needs --state-dir: it remembers since when a row is offline");
+        return ExitCode::from(2);
+    };
+    let (gate, forge, token) = match client(cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    // without --remove the transport refuses every write
+    let http: Arc<dyn cidf::http::Http> = if cli.remove {
+        gate
+    } else {
+        Arc::new(cidf::http::ReadOnly(gate))
+    };
+    let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
+    let sweep = runners::Sweep {
+        http,
+        base: forge.base.clone(),
+        token,
+        state_dir,
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64()),
+        offline_for: f64::from(cli.offline_hours) * 3600.0,
+        remove: cli.remove,
+        pause: runners::PAUSE,
+    };
+    match sweep.run(&admin, &mut report::Report::stdout()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    }
 }
 
 /// What the verdict run needs, ready to move to its worker thread: the declaration (cloned, so the worker owns it),
