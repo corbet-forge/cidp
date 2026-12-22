@@ -62,6 +62,11 @@ deployment names its own.
 file, cached in `--state-dir` like the CI probe): `--protection-budget N` (default 400) and `--ci-probe-budget N` (default 160)
 limit the requests of one run; what a run does not reach is left to the next.
 
+An `apply` takes the repositories that changed since they were last probed (`updated_at` is not the one of a cached
+probe, or there is none) first, each with its reads and corrections, so that a budget or the time limit of a run cuts only
+what did not change. A `plan` keeps name order. What a run did not reach is named: on standard error, and in the verdict's
+`status.json` under `unreached`.
+
 With `--digests FILE`, a successful run records every clean repository's digest (written atomically, only on
 success), and the next run reads only the repositories it selects -- new, changed (its listing view, its declaration
 entry, the global declaration or placement, or this program's source moved), or expired after the probe TTL --

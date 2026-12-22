@@ -11,7 +11,7 @@
 //! `advisory(limit=600)`): the script stops a run with a signal, which a thread cannot be stopped with, so on expiry
 //! the verdict is `failing` and the program exits, which ends the worker.
 use crate::obj;
-use crate::plan::{Drift, Failure, Options, Planner};
+use crate::plan::{lock, Drift, Failure, Options, Planner, Unreached};
 use crate::report::{self, Report};
 use serde_json::{json, Value};
 use std::any::Any;
@@ -118,6 +118,7 @@ pub(crate) fn advisory<F>(
     directory: &Path,
     limit: Duration,
     now: impl Fn() -> i64 + Send + Sync + 'static,
+    unreached: &Unreached,
     run: F,
 ) -> String
 where
@@ -152,7 +153,11 @@ where
             Vec::new(),
         ),
     };
-    publish(directory, state, now(), error, &drift);
+    let unreached: Vec<String> = lock(unreached).iter().cloned().collect();
+    if !unreached.is_empty() {
+        eprintln!("cidp: not reached: {}", unreached.join(", "));
+    }
+    publish(directory, state, now(), error, &drift, &unreached);
     state.to_owned()
 }
 
@@ -161,8 +166,15 @@ where
 /// removed only after it was written, so a stale or missing `status.json` is what the watchdog sees as down. An
 /// unwritable verdict is printed to stderr; the state is still returned (and the caller still exits 0). A state
 /// other than healthy is the script's line on stderr.
-fn publish(directory: &Path, state: &str, at: i64, error: Option<String>, drift: &[Drift]) {
-    if let Err(e) = write_verdict(directory, state, at, error, drift) {
+fn publish(
+    directory: &Path,
+    state: &str,
+    at: i64,
+    error: Option<String>,
+    drift: &[Drift],
+    unreached: &[String],
+) {
+    if let Err(e) = write_verdict(directory, state, at, error, drift, unreached) {
         eprintln!(
             "cidp: the verdict could not be written to {}: {e}",
             directory.join("status.json").display()
@@ -182,6 +194,7 @@ fn write_verdict(
     at: i64,
     error: Option<String>,
     drift: &[Drift],
+    unreached: &[String],
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(directory)?;
     let marker = directory.join("failing");
@@ -202,6 +215,9 @@ fn write_verdict(
             lines.push(json!(format!("and {} more", drift.len() - 20)));
         }
         verdict.insert("drift".into(), Value::Array(lines));
+    }
+    if !unreached.is_empty() {
+        verdict.insert("unreached".into(), json!(unreached));
     }
     let temporary = directory.join(".status.json.tmp");
     std::fs::write(
@@ -234,7 +250,11 @@ pub(crate) struct Prepared {
 /// The verdict mode's run: the apply of the declaration, on a worker thread under [`LIMIT`], its verdict published
 /// in `directory`. A preparation that failed (no token) is the run's failure: `failing`, never a failed unit.
 pub(crate) fn advisory_apply(directory: PathBuf, prepared: Result<Prepared, String>) -> String {
-    advisory(&directory, LIMIT, system_now, move || {
+    let unreached = prepared
+        .as_ref()
+        .map(|p| p.options.unreached.clone())
+        .unwrap_or_default();
+    advisory(&directory, LIMIT, system_now, &unreached, move || {
         let prepared = prepared.map_err(Failure)?;
         let Prepared {
             declaration,
@@ -355,6 +375,7 @@ mod tests {
                 dir,
                 LIMIT,
                 || 1234,
+                &Unreached::default(),
                 planner_run(Arc::new(Moved) as Arc<dyn Http>),
             ),
             "failing"
@@ -375,6 +396,7 @@ mod tests {
                 dir,
                 Duration::from_millis(50),
                 || 0,
+                &Unreached::default(),
                 planner_run(Arc::new(Slow) as Arc<dyn Http>),
             ),
             "failing"
@@ -385,7 +407,13 @@ mod tests {
 
         let quiet = Arc::new(FakeForgejo::new());
         assert_eq!(
-            advisory(dir, LIMIT, || 5678, planner_run(quiet.clone())),
+            advisory(
+                dir,
+                LIMIT,
+                || 5678,
+                &Unreached::default(),
+                planner_run(quiet.clone())
+            ),
             "healthy"
         );
         assert_eq!(
@@ -402,7 +430,13 @@ mod tests {
         let drifting = Arc::new(FakeForgejo::new());
         drifting.org("team", 7, "public"); // undeclared: private
         assert_eq!(
-            advisory(dir, LIMIT, || 9, planner_run(drifting.clone())),
+            advisory(
+                dir,
+                LIMIT,
+                || 9,
+                &Unreached::default(),
+                planner_run(drifting.clone())
+            ),
             "drift"
         );
         assert_eq!(
@@ -416,7 +450,13 @@ mod tests {
         let blocked = dir.join("file");
         std::fs::write(&blocked, "not a directory").unwrap();
         assert_eq!(
-            advisory(&blocked, LIMIT, || 0, planner_run(quiet)),
+            advisory(
+                &blocked,
+                LIMIT,
+                || 0,
+                &Unreached::default(),
+                planner_run(quiet)
+            ),
             "healthy"
         );
 
@@ -497,7 +537,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let dir = directory.path();
         assert_eq!(
-            advisory(dir, LIMIT, || 42, move || panic!("boom")),
+            advisory(
+                dir,
+                LIMIT,
+                || 42,
+                &Unreached::default(),
+                move || panic!("boom")
+            ),
             "failing"
         );
         let verdict = read_verdict(dir);
@@ -519,7 +565,10 @@ mod tests {
                 fields: obj! {"repository" => format!("team/r{i}"), "declared" => "private", "live" => "public"},
             })
             .collect();
-        assert_eq!(advisory(dir, LIMIT, || 7, move || Ok(drift)), "drift");
+        assert_eq!(
+            advisory(dir, LIMIT, || 7, &Unreached::default(), move || Ok(drift)),
+            "drift"
+        );
         let lines = read_verdict(dir)["drift"].as_array().unwrap().clone();
         assert_eq!(lines.len(), 21);
         assert_eq!(lines[0], json!("team/r0 is public, declared private"));
@@ -532,7 +581,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let dir = directory.path();
         assert_eq!(
-            advisory(dir, LIMIT, || 7, move || { Err(Failure("x".repeat(400))) }),
+            advisory(
+                dir,
+                LIMIT,
+                || 7,
+                &Unreached::default(),
+                move || { Err(Failure("x".repeat(400))) }
+            ),
             "failing"
         );
         let error = read_verdict(dir)["error"].as_str().unwrap().to_owned();

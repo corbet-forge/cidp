@@ -49,6 +49,8 @@ mod tests_objects;
 #[cfg(test)]
 mod tests_only;
 #[cfg(test)]
+mod tests_order;
+#[cfg(test)]
 mod tests_org;
 #[cfg(test)]
 mod tests_protection;

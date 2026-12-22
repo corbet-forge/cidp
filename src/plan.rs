@@ -186,6 +186,20 @@ pub struct Options {
     /// in the order given; `None` is a full run. With it set, the organization
     /// steps, the probe cache and the digests are neither consulted nor written.
     pub only: Option<Vec<String>>,
+    /// The repositories the run has not finished yet, readable while it runs: what a run that is cut off did not
+    /// reach. A run that ends leaves in it what its budgets did not reach.
+    pub unreached: Unreached,
+}
+
+/// The names of the repositories a run did not reach.
+pub type Unreached = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;
+
+pub(crate) fn lock(
+    unreached: &Unreached,
+) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+    unreached
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Options {
@@ -209,6 +223,7 @@ impl Options {
             source: None,
             observe_concurrently: false,
             only: None,
+            unreached: Unreached::default(),
         }
     }
 }
@@ -254,6 +269,8 @@ pub struct Planner<'a> {
     changed_repos: HashSet<String>,
     /// Repositories this run's budgets did not reach: not recorded.
     budget_stopped: HashSet<String>,
+    /// See [`Options::unreached`].
+    unreached: Unreached,
     /// `--only`: the named repositories (lower case), for membership; `None` is a full run.
     only: Option<HashSet<String>>,
     /// `--only`: the named repositories (lower case) in command-line order,
@@ -372,6 +389,7 @@ impl<'a> Planner<'a> {
             ci_dispatched: HashSet::new(),
             changed_repos: HashSet::new(),
             budget_stopped: HashSet::new(),
+            unreached: options.unreached,
             gate: None,
             admin_maker: None,
             apply: false,
@@ -525,7 +543,6 @@ impl<'a> Planner<'a> {
     fn select(
         &mut self,
         repos: &BTreeMap<String, RepositoryView>,
-        live_orgs: &BTreeMap<String, cidf::Organization>,
     ) -> Result<(HashSet<String>, BTreeMap<String, crate::walk::StoredEntry>)> {
         if !self.walk_on() {
             let selected: HashSet<String> = repos
@@ -533,9 +550,6 @@ impl<'a> Planner<'a> {
                 .filter(|n| self.only_named(n))
                 .cloned()
                 .collect();
-            if self.observe_concurrently {
-                self.observe_selected(repos, &selected, live_orgs)?;
-            }
             return Ok((selected, BTreeMap::new()));
         }
         let stored = if self.full_walk {
@@ -557,11 +571,6 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-        }
-        // Observe the selected repositories concurrently when asked; the
-        // serial path leaves `observed` empty and reads in `run` below.
-        if self.observe_concurrently {
-            self.observe_selected(repos, &selected, live_orgs)?;
         }
         Ok((selected, stored))
     }
@@ -722,7 +731,7 @@ impl<'a> Planner<'a> {
                 self.budget_stopped.insert(name.clone());
             }
         }
-        self.observed = observed;
+        self.observed.extend(observed);
         Ok(())
     }
 
@@ -950,6 +959,42 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// The repositories whose state moved since the run that last probed them: `updated_at` is not the one of a cached
+    /// probe, or a repository we probe has none. Without any cached probe nothing is known to have changed.
+    fn changed_since_probed(
+        &self,
+        repos: &BTreeMap<String, RepositoryView>,
+        owners: &HashSet<&str>,
+    ) -> HashSet<String> {
+        if self.probes.is_empty() {
+            return HashSet::new();
+        }
+        repos
+            .iter()
+            .filter(|(name, repo)| {
+                let owner = name.split('/').next().unwrap_or_default();
+                let ci_off = !repo.mirror
+                    && (self.declaration.organizations.get(owner).and_then(|o| o.ci) == Some(false)
+                        || self
+                            .declaration
+                            .repositories
+                            .get(*name)
+                            .and_then(|r| r.setting("archived"))
+                            == Some(&Value::Bool(true)));
+                if ci_off || !self.first_party(name, repo, owners) {
+                    return false;
+                }
+                let key = repo
+                    .id
+                    .map_or_else(|| (*name).clone(), |id| id.to_string());
+                let ci_stale = !matches!(self.probes.get(&key), Some(Probed::Ci(seen)) if seen.at == repo.updated_at);
+                let contexts_stale = matches!(self.probes.get(&format!("pr:{key}")), Some(Probed::Contexts(seen)) if seen.at != repo.updated_at);
+                ci_stale || contexts_stale
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// The plan for the organizations and the repositories. Returns the number of changes and the drift.
     fn run_repositories(&mut self) -> Result<(u32, Vec<Drift>)> {
         let declaration = self.declaration;
@@ -1066,7 +1111,7 @@ impl<'a> Planner<'a> {
         // when its stored entry is older than the probe TTL. The concurrent observation (when on) runs now, before the
         // serial reconcile below, so that the per-repository lines keep the order of the script: visibility first, then
         // the history of the same repository.
-        let (selected, stored_digests) = self.select(&repos, &live_orgs)?;
+        let (selected, stored_digests) = self.select(&repos)?;
         // Absent `--only` names, in command-line order, once: a declared one not
         // created was held back above, an undeclared one is found here (a created
         // or renamed one is in `repos` or already reported, with its refusal).
@@ -1086,214 +1131,265 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        for (name, repo) in &repos {
-            if self.only.is_some() && !self.only_named(name) {
-                continue;
-            }
-            let owner = name.split('/').next().unwrap_or_default();
-            if !live_orgs.contains_key(owner)
-                && !personal.contains(owner)
-                && !self.only_owner(owner)
-            {
-                continue; // other users' repositories are not ours to judge
-            }
-            // Visibility: compared for every repository, selected or not (it costs no request).
-            let declared = declared_repos
-                .get(name)
-                .map_or("private", |r| r.visibility.as_str());
-            let live = if repo.private {
-                Visibility::Private.as_str()
-            } else {
-                Visibility::Public.as_str()
-            };
-            if live != declared {
-                self.found(
-                    "visibility",
-                    obj! {"repository" => name, "declared" => declared, "live" => live},
-                );
-            }
-            // Forbidden commits: in a public repository private history; in any repository the commits a history
-            // rewrite removed, which must never come back through an old clone. Reported as drift on every run for
-            // a selected repository (its observation carries them when the reads ran concurrently).
-            if !selected.contains(name) {
-                continue;
-            }
-            let present = if let Some(obs) = self.observed.get(name) {
-                obs.history.clone()
-            } else {
-                let oids = declared_repos.get(name).map_or(&[][..], |r| r.forbidden());
-                if oids.is_empty() {
-                    Vec::new()
-                } else {
-                    self.history_present(name, oids)?
-                }
-            };
-            if !present.is_empty() {
-                let kind = if live == "public" {
-                    "private-history"
-                } else {
-                    "forbidden-history"
-                };
-                self.found(kind, obj! {"repository" => name, "commits" => present});
-            }
-        }
-
-        // CI is derived, not declared: Actions are on exactly where the default branch carries `.ci/ccid.toml`, and the
-        // workflow ccid renders from it must be there too. A `settings.has_actions` in the declaration is an exception
-        // that wins. An organization declared `"ci": false` (the archive: kept whole, fed into nothing) runs nothing:
-        // its repositories are not probed and get Actions off. A repository declared `settings.archived: true` likewise
-        // derives Actions off whatever its ccid.toml says (archived means nothing runs there, and the forge takes the
-        // setting), without a probe; an explicit `has_actions` still wins over that derived off.
         let owners: HashSet<&str> = live_orgs
             .keys()
             .map(String::as_str)
             .chain(personal.iter().copied())
             .collect();
-        let mut budget = if self.only.is_some() {
-            u32::MAX
+        // An apply takes the repositories that changed since they were last probed first, each pass with its reads and
+        // corrections, so that a budget or the time limit cuts only what did not change. A plan keeps name order.
+        let changed = if self.apply && self.only.is_none() {
+            self.changed_since_probed(&repos, &owners)
         } else {
-            self.budget
+            HashSet::new()
         };
+        let (first, rest): (HashSet<String>, HashSet<String>) = repos
+            .keys()
+            .cloned()
+            .partition(|name| changed.contains(name));
+        *lock(&self.unreached) = repos
+            .keys()
+            .filter(|name| {
+                let owner = name.split('/').next().unwrap_or_default();
+                selected.contains(*name) && (owners.contains(owner) || self.only_owner(owner))
+            })
+            .cloned()
+            .collect();
         let mut derived: BTreeMap<String, CiState> = BTreeMap::new();
-        for (name, repo) in &repos {
-            if self.only.is_some() && !self.only_named(name) {
+        for pass in [first, rest] {
+            if pass.is_empty() {
                 continue;
             }
-            if self.walk_on() && !selected.contains(name) {
-                continue;
+            // The concurrent observation (when on) runs before the serial reconcile of the pass, so that the
+            // per-repository lines keep the order of the script; the serial path reads where it reconciles.
+            if self.observe_concurrently {
+                let wanted: HashSet<String> = selected.intersection(&pass).cloned().collect();
+                self.observe_selected(&repos, &wanted, &live_orgs)?;
             }
-            if declared_repos.get(name).and_then(|r| r.setting("archived"))
-                == Some(&Value::Bool(true))
-                && !repo.mirror
-            {
-                derived.insert(
-                    name.clone(),
-                    CiState {
-                        ccid: false,
-                        workflows: true,
-                        requests: 0,
-                        code: false,
-                    },
-                );
-                continue;
-            }
-            // archived ones too: the forge takes the setting on an archived repository, and nothing may run there
-            let owner = name.split('/').next().unwrap_or_default();
-            if declared_orgs.get(owner).and_then(|o| o.ci) == Some(false) && !repo.mirror {
-                derived.insert(
-                    name.clone(),
-                    CiState {
-                        ccid: false,
-                        workflows: true,
-                        requests: 0,
-                        code: false,
-                    },
-                );
-                continue;
-            }
-            if !self.first_party(name, repo, &owners) {
-                continue;
-            }
-            if let Some(obs) = self.observed.get(name) {
-                if let Some(state) = obs.ci {
-                    // the observer's requests were charged to the run's budget when it finished
-                    derived.insert(name.clone(), state);
+            for (name, repo) in &repos {
+                if !pass.contains(name) || (self.only.is_some() && !self.only_named(name)) {
+                    continue;
                 }
-                continue;
+                let owner = name.split('/').next().unwrap_or_default();
+                if !live_orgs.contains_key(owner)
+                    && !personal.contains(owner)
+                    && !self.only_owner(owner)
+                {
+                    continue; // other users' repositories are not ours to judge
+                }
+                // Visibility: compared for every repository, selected or not (it costs no request).
+                let declared = declared_repos
+                    .get(name)
+                    .map_or("private", |r| r.visibility.as_str());
+                let live = if repo.private {
+                    Visibility::Private.as_str()
+                } else {
+                    Visibility::Public.as_str()
+                };
+                if live != declared {
+                    self.found(
+                        "visibility",
+                        obj! {"repository" => name, "declared" => declared, "live" => live},
+                    );
+                }
+                // Forbidden commits: in a public repository private history; in any repository the commits a history
+                // rewrite removed, which must never come back through an old clone. Reported as drift on every run for
+                // a selected repository (its observation carries them when the reads ran concurrently).
+                if !selected.contains(name) {
+                    continue;
+                }
+                let present = if let Some(obs) = self.observed.get(name) {
+                    obs.history.clone()
+                } else {
+                    let oids = declared_repos.get(name).map_or(&[][..], |r| r.forbidden());
+                    if oids.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.history_present(name, oids)?
+                    }
+                };
+                if !present.is_empty() {
+                    let kind = if live == "public" {
+                        "private-history"
+                    } else {
+                        "forbidden-history"
+                    };
+                    self.found(kind, obj! {"repository" => name, "commits" => present});
+                }
             }
-            let Some(state) = self.ci_state(name, repo, budget)? else {
-                self.budget_stopped.insert(name.clone());
-                continue;
-            };
-            if self.only.is_none() {
-                budget -= state.requests;
-            }
-            derived.insert(name.clone(), state);
-        }
-        self.save_probes();
-        for (name, state) in &derived {
-            let entry = declared_repos.get(name);
-            let wanted = entry
-                .and_then(|r| r.setting("has_actions"))
-                .and_then(Value::as_bool)
-                .unwrap_or(state.ccid);
-            if wanted && state.ccid && !state.workflows {
-                self.found("ci-workflow-missing", obj! {"repository" => name});
-            }
-            // Code and no ccid.toml: nothing builds or tests it. Reported only (the switch is derived, never set by
-            // hand); a declared `has_actions` is a stated exception (a hand-written workflow, an archive) and is not
-            // reported.
-            if state.code && !state.ccid && entry.and_then(|r| r.setting("has_actions")).is_none() {
-                self.found("ci-missing", obj! {"repository" => name});
-            }
-            if entry.is_none() {
-                let mut wanted = IndexMap::new();
-                wanted.insert("has_actions".to_owned(), Value::Bool(state.ccid));
-                self.settings(name, &wanted, &repos[name])?;
-            }
-        }
 
-        // Settings and topics of the declared repositories that exist.
-        let mut sorted_repos: Vec<_> = declared_repos.iter().collect();
-        sorted_repos.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, entry) in sorted_repos {
-            if self.only.is_some() && !self.only_named(name) {
-                continue;
-            }
-            if self.walk_on() && !selected.contains(name) {
-                continue;
-            }
-            let Some(live) = repos.get(name) else {
-                continue;
+            // CI is derived, not declared: Actions are on exactly where the default branch carries `.ci/ccid.toml`, and the
+            // workflow ccid renders from it must be there too. A `settings.has_actions` in the declaration is an exception
+            // that wins. An organization declared `"ci": false` (the archive: kept whole, fed into nothing) runs nothing:
+            // its repositories are not probed and get Actions off. A repository declared `settings.archived: true` likewise
+            // derives Actions off whatever its ccid.toml says (archived means nothing runs there, and the forge takes the
+            // setting), without a probe; an explicit `has_actions` still wins over that derived off.
+            let mut budget = if self.only.is_some() {
+                u32::MAX
+            } else {
+                self.budget
             };
-            let mut wanted: IndexMap<String, Value> = entry.settings.clone().unwrap_or_default();
-            if let Some(state) = derived.get(name) {
-                wanted
-                    .entry("has_actions".to_owned())
-                    .or_insert(Value::Bool(state.ccid));
-            }
-            // `archived`: a repository declared archived is made read-only LAST (after its topics, hooks, deploy keys
-            // and branch protections are right), and once it is archived on the forge its
-            // other state is left alone: Forgejo answers HTTP 423 to every write on an archived repository, so a
-            // reconcile that kept writing would fail on it every run. Declared `archived: false` lifts the archive
-            // FIRST, so the rest can be written again. The final `{archived: true}` step is compared with the live
-            // view of the search listing, stale on purpose, like the script this program replaces.
-            let archived = wanted.shift_remove("archived").and_then(|v| v.as_bool());
-            if archived == Some(false) {
-                let lift: IndexMap<String, Value> =
-                    IndexMap::from([("archived".to_owned(), Value::Bool(false))]);
-                self.settings(name, &lift, live)?;
-            }
-            let frozen = archived == Some(true) && live.archived;
-            self.settings(name, &wanted, live)?;
-            if !frozen {
-                if let Some(topics) = &entry.topics {
-                    self.topics(name, topics, live)?;
+            let mut pass_derived: BTreeMap<String, CiState> = BTreeMap::new();
+            for (name, repo) in &repos {
+                if !pass.contains(name) || (self.only.is_some() && !self.only_named(name)) {
+                    continue;
                 }
-                if let Some(hooks) = &entry.hooks {
-                    self.hooks(name, hooks)?;
+                if self.walk_on() && !selected.contains(name) {
+                    continue;
                 }
-                if let Some(keys) = &entry.deploy_keys {
-                    self.deploy_keys(name, keys)?;
+                if declared_repos.get(name).and_then(|r| r.setting("archived"))
+                    == Some(&Value::Bool(true))
+                    && !repo.mirror
+                {
+                    pass_derived.insert(
+                        name.clone(),
+                        CiState {
+                            ccid: false,
+                            workflows: true,
+                            requests: 0,
+                            code: false,
+                        },
+                    );
+                    continue;
                 }
-                if let Some(protections) = &entry.branch_protections {
-                    self.branch_protections(name, protections)?;
+                // archived ones too: the forge takes the setting on an archived repository, and nothing may run there
+                let owner = name.split('/').next().unwrap_or_default();
+                if declared_orgs.get(owner).and_then(|o| o.ci) == Some(false) && !repo.mirror {
+                    pass_derived.insert(
+                        name.clone(),
+                        CiState {
+                            ccid: false,
+                            workflows: true,
+                            requests: 0,
+                            code: false,
+                        },
+                    );
+                    continue;
+                }
+                if !self.first_party(name, repo, &owners) {
+                    continue;
+                }
+                if let Some(obs) = self.observed.get(name) {
+                    if let Some(state) = obs.ci {
+                        // the observer's requests were charged to the run's budget when it finished
+                        pass_derived.insert(name.clone(), state);
+                    }
+                    continue;
+                }
+                let Some(state) = self.ci_state(name, repo, budget)? else {
+                    self.budget_stopped.insert(name.clone());
+                    continue;
+                };
+                if self.only.is_none() {
+                    budget -= state.requests;
+                }
+                pass_derived.insert(name.clone(), state);
+            }
+            if self.only.is_none() {
+                self.budget = budget;
+            }
+            self.save_probes();
+            for (name, state) in &pass_derived {
+                let entry = declared_repos.get(name);
+                let wanted = entry
+                    .and_then(|r| r.setting("has_actions"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(state.ccid);
+                if wanted && state.ccid && !state.workflows {
+                    self.found("ci-workflow-missing", obj! {"repository" => name});
+                }
+                // Code and no ccid.toml: nothing builds or tests it. Reported only (the switch is derived, never set by
+                // hand); a declared `has_actions` is a stated exception (a hand-written workflow, an archive) and is not
+                // reported.
+                if state.code
+                    && !state.ccid
+                    && entry.and_then(|r| r.setting("has_actions")).is_none()
+                {
+                    self.found("ci-missing", obj! {"repository" => name});
+                }
+                if entry.is_none() {
+                    let mut wanted = IndexMap::new();
+                    wanted.insert("has_actions".to_owned(), Value::Bool(state.ccid));
+                    self.settings(name, &wanted, &repos[name])?;
                 }
             }
-            if archived == Some(true) {
-                let archive: IndexMap<String, Value> =
-                    IndexMap::from([("archived".to_owned(), Value::Bool(true))]);
-                self.settings(name, &archive, live)?;
+
+            // Settings and topics of the declared repositories that exist.
+            let mut sorted_repos: Vec<_> = declared_repos.iter().collect();
+            sorted_repos.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, entry) in sorted_repos {
+                if !pass.contains(name) || (self.only.is_some() && !self.only_named(name)) {
+                    continue;
+                }
+                if self.walk_on() && !selected.contains(name) {
+                    continue;
+                }
+                let Some(live) = repos.get(name) else {
+                    continue;
+                };
+                let mut wanted: IndexMap<String, Value> =
+                    entry.settings.clone().unwrap_or_default();
+                if let Some(state) = pass_derived.get(name) {
+                    wanted
+                        .entry("has_actions".to_owned())
+                        .or_insert(Value::Bool(state.ccid));
+                }
+                // `archived`: a repository declared archived is made read-only LAST (after its topics, hooks, deploy keys
+                // and branch protections are right), and once it is archived on the forge its
+                // other state is left alone: Forgejo answers HTTP 423 to every write on an archived repository, so a
+                // reconcile that kept writing would fail on it every run. Declared `archived: false` lifts the archive
+                // FIRST, so the rest can be written again. The final `{archived: true}` step is compared with the live
+                // view of the search listing, stale on purpose, like the script this program replaces.
+                let archived = wanted.shift_remove("archived").and_then(|v| v.as_bool());
+                if archived == Some(false) {
+                    let lift: IndexMap<String, Value> =
+                        IndexMap::from([("archived".to_owned(), Value::Bool(false))]);
+                    self.settings(name, &lift, live)?;
+                }
+                let frozen = archived == Some(true) && live.archived;
+                self.settings(name, &wanted, live)?;
+                if !frozen {
+                    if let Some(topics) = &entry.topics {
+                        self.topics(name, topics, live)?;
+                    }
+                    if let Some(hooks) = &entry.hooks {
+                        self.hooks(name, hooks)?;
+                    }
+                    if let Some(keys) = &entry.deploy_keys {
+                        self.deploy_keys(name, keys)?;
+                    }
+                    if let Some(protections) = &entry.branch_protections {
+                        self.branch_protections(name, protections)?;
+                    }
+                }
+                if archived == Some(true) {
+                    let archive: IndexMap<String, Value> =
+                        IndexMap::from([("archived".to_owned(), Value::Bool(true))]);
+                    self.settings(name, &archive, live)?;
+                }
             }
+            self.derived_protections(&repos, &pass_derived)?;
+            self.save_probes();
+            lock(&self.unreached)
+                .retain(|name| !pass.contains(name) || self.budget_stopped.contains(name));
+            derived.extend(pass_derived);
         }
-        self.derived_protections(&repos, &derived)?;
-        self.save_probes();
         if self.only.is_none() {
             crate::org_objects::teams(self, &live_orgs)?;
             crate::org_objects::org_actions_secrets(self, &live_orgs)?;
         }
         // Record digests only after a successful run (exit 0 or 3).
         self.record_digests(&repos, &selected, &stored_digests, &derived)?;
+        let mut stopped = lock(&self.unreached);
+        *stopped = self.budget_stopped.iter().cloned().collect();
+        if !stopped.is_empty() {
+            let names: Vec<&str> = stopped.iter().map(String::as_str).collect();
+            eprintln!(
+                "cidp: this run's budgets did not reach: {}",
+                names.join(", ")
+            );
+        }
+        drop(stopped);
         self.report.line(
             &obj! {"changes" => self.changes, "drift" => self.drift.len(), "apply" => self.apply},
         );
@@ -1356,7 +1452,14 @@ impl<'a> Planner<'a> {
         derived: &BTreeMap<String, CiState>,
     ) -> Result<()> {
         let declared = &self.declaration.repositories;
+        // The repository before this one: finished, so no longer unreached unless a budget stopped it.
+        let mut previous: Option<&String> = None;
         for (name, state) in derived {
+            if let Some(done) = previous.replace(name) {
+                if !self.budget_stopped.contains(done) {
+                    lock(&self.unreached).remove(done);
+                }
+            }
             if self.only.is_some() && !self.only_named(name) {
                 continue;
             }
