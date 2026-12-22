@@ -540,3 +540,18 @@ fn the_opt_out_must_be_false() {
         assert!(message.contains("derived_protection"), "{value}: {message}");
     }
 }
+
+#[test]
+fn a_rendered_file_that_cannot_be_read_leaves_the_rule_as_it_is() {
+    let fake = forge_with_workflows();
+    let twice =
+        plain("ci", &["verify", "types"]).replacen("jobs:\n", "env: {}\nenv: {}\njobs:\n", 1);
+    fake.file_text("team/wrong", ".forgejo/workflows/ci.yml", &twice);
+    let (_, plan) = go(&decl(), &fake, true, Options::new(&[], None));
+    plan.result.as_ref().unwrap();
+    let named: Vec<Value> = derived_lines(&plan)
+        .iter()
+        .map(|l| l["repository"].clone())
+        .collect();
+    assert_eq!(named, ["team/plain"]);
+}
