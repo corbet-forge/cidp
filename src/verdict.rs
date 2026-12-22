@@ -48,6 +48,11 @@ pub(crate) fn describe(drift: &Drift) -> String {
         ),
         "private-history" | "forbidden-history" => format!("{what} contains forbidden commits"),
         "ci-workflow-missing" => format!("{what} is missing its CI workflow"),
+        "ci-workflow-unreadable" => format!(
+            "{what} has an unreadable CI workflow, {}: {}",
+            field("file"),
+            field("reason")
+        ),
         "ci-missing" => format!("{what} holds code but no .ci/ccid.toml: no build job runs"),
         "ci-dispatch-failed" => format!(
             "{what} had its Actions switched on but ci.yml could not be dispatched (status {})",

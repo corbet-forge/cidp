@@ -198,7 +198,8 @@ fn read(path: &std::path::Path) -> Result<String, String> {
 /// `contexts`: the required pull-request contexts of the given rendered workflow files, one per line on stdout,
 /// the derivation's notes on stderr. The file name in a note is the base name, as in `plan` (which reads
 /// `.forgejo/workflows/<file>`). Fail closed: no file, or an unreadable or non-UTF-8 file, is a non-zero exit
-/// and nothing is printed. A file that is not rendered by ccid yields only its note, as in `plan`.
+/// and nothing is printed; so is a rendered file that is no workflow, whose note names the reason (`plan` reports it as
+/// drift). A file that is not rendered by ccid yields only its note, as in `plan`.
 fn contexts_mode(files: &[PathBuf]) -> ExitCode {
     if files.is_empty() {
         eprintln!("cidp: contexts needs at least one FILE (fail closed)");
@@ -218,9 +219,13 @@ fn contexts_mode(files: &[PathBuf]) -> ExitCode {
             }
         }
     }
-    let (contexts, notes) = derive::rendered_pr_contexts(&workflows);
+    let (contexts, notes, unreadable) = derive::rendered_pr_contexts(&workflows);
     for note in &notes {
         eprintln!("{note}");
+    }
+    if !unreadable.is_empty() {
+        eprintln!("cidp: a rendered workflow cannot be read, so there is no list (fail closed)");
+        return ExitCode::from(1);
     }
     for context in &contexts {
         println!("{context}");

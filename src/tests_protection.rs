@@ -389,7 +389,8 @@ fn the_contexts_of_the_rendered_samples() {
             "name: hand\non: pull_request\njobs:\n  h: {}\n".into(),
         ),
     ];
-    let (contexts, notes) = rendered_pr_contexts(&samples);
+    let (contexts, notes, unreadable) = rendered_pr_contexts(&samples);
+    assert!(unreadable.is_empty());
     assert_eq!(
         contexts,
         [

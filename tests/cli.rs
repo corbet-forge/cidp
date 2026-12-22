@@ -359,4 +359,14 @@ fn contexts_fails_closed_without_a_file_on_a_missing_file_and_on_a_malformed_fil
     assert_ne!(code, 0, "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(!stderr.is_empty(), "the error is said");
+    // A rendered file that is no workflow, beside a good one: no list at all (a shorter one would drop its jobs).
+    let twice = temp.path().join("ci.yml");
+    let text = plain("ci", &["verify"]).replacen("jobs:\n", "env: {}\nenv: {}\njobs:\n", 1);
+    std::fs::write(&twice, text).unwrap();
+    let good = temp.path().join("unit.yml");
+    std::fs::write(&good, plain("unit", &["unit"])).unwrap();
+    let (code, stdout, stderr) = run_contexts(&[twice, good]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ci.yml: unparsable ("), "{stderr}");
 }

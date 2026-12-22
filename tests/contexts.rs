@@ -30,11 +30,11 @@ fn contexts(text: &str) -> (String, String) {
         .arg(&path)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    (
-        String::from_utf8(out.stdout).unwrap(),
-        String::from_utf8(out.stderr).unwrap(),
-    )
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    // a rendered file that is no workflow has no list, not an empty one
+    let code = i32::from(stderr.contains("unparsable"));
+    assert_eq!(out.status.code(), Some(code), "{stderr}");
+    (String::from_utf8(out.stdout).unwrap(), stderr)
 }
 
 /// Every case is read and all that differ are named at once.

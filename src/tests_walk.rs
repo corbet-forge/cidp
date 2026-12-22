@@ -73,6 +73,8 @@ fn counter(start: f64) -> Arc<std::sync::atomic::AtomicU64> {
 struct Harness {
     fake: Arc<FakeForgejo>,
     dir: tempfile::TempDir,
+    /// The probe cache of the runs is kept in `dir`.
+    cached: bool,
     clock: Arc<std::sync::atomic::AtomicU64>,
     gate: Arc<Adaptive<Arc<dyn Http>>>,
 }
@@ -83,6 +85,7 @@ impl Harness {
         Self {
             fake,
             dir: tempfile::tempdir().unwrap(),
+            cached: false,
             clock: counter(1000.0),
             gate: Arc::new(Adaptive::new(inner)),
         }
@@ -104,7 +107,7 @@ impl Harness {
         )
     }
     fn options(&self, decl_text: &str, placement_text: &str, concurrent: bool) -> Options {
-        let mut o = Options::new(&[], None);
+        let mut o = Options::new(&[], self.cached.then(|| self.dir.path().to_owned()));
         o.now = Box::new({
             let c = self.clock.clone();
             move || c.load(std::sync::atomic::Ordering::SeqCst) as f64
@@ -546,4 +549,68 @@ fn a_concurrent_run_without_digests_has_the_serial_report_also_when_a_budget_is_
         (out.text(), format!("{result:?}"))
     };
     assert_eq!(run(false), run(true));
+}
+
+/// A rendered workflow that cannot be read: plan and apply, serial and concurrent, name the file and the reason as drift
+/// (exit 3) on every run, also when the answer comes from the probe cache; the rule stays and the repository is never
+/// recorded as clean.
+#[test]
+fn an_unreadable_rendered_workflow_is_drift_on_every_run() {
+    for (apply, concurrent) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("apply {apply}, concurrent {concurrent}");
+        let (fake, decl) = scenario();
+        let twice = ci_text("ci").replacen("jobs:\n", "env: {}\nenv: {}\njobs:\n", 1);
+        fake.file_text("team/ccid", ".forgejo/workflows/ci.yml", &twice);
+        fake.file_text(
+            "team/ccid",
+            ".forgejo/workflows/tests.yml",
+            &ci_text("unit"),
+        );
+        let rule = fake.stored_protections("team/ccid");
+        let mut harness = Harness::new(fake.clone());
+        harness.cached = true;
+        for run in 1..=3 {
+            if run == 3 {
+                // an entry of a version that did not keep the unreadable files is read again, not believed
+                let path = harness.dir.path().join("ci-probes.json");
+                let mut cache: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                let entry = cache["pr:1"].as_object_mut().unwrap();
+                assert!(entry.remove("unreadable").is_some(), "{case}");
+                entry["contexts"] = json!(["unit / verify (pull_request)"]);
+                std::fs::write(&path, cache.to_string()).unwrap();
+            }
+            let since = fake.requests().len();
+            let plan = harness.run(&decl, apply, concurrent);
+            let (changes, drift) = plan.result.as_ref().unwrap();
+            assert_eq!(*changes, 0, "{case}, run {run}");
+            let lines: Vec<Value> = plan
+                .out
+                .lines()
+                .into_iter()
+                .filter(|l| l["drift"] == "ci-workflow-unreadable")
+                .collect();
+            assert_eq!(lines.len(), 1, "{case}, run {run}: {lines:?}");
+            assert_eq!(lines[0]["repository"], "team/ccid");
+            assert_eq!(lines[0]["file"], "ci.yml");
+            assert!(lines[0]["reason"].as_str().unwrap().contains("env"));
+            let named = drift.iter().find(|d| d.kind == "ci-workflow-unreadable");
+            let said = crate::verdict::describe(named.unwrap());
+            assert!(
+                said.starts_with("team/ccid has an unreadable CI workflow, ci.yml: "),
+                "{said}"
+            );
+            let files = fake.requests()[since..]
+                .iter()
+                .filter(|r| r.path.contains("/contents/.forgejo/workflows/"))
+                .count();
+            assert_eq!(files > 0, run != 2, "{case}, run {run}: the cache answers");
+            assert!(
+                !harness.stored().contains_key("team/ccid"),
+                "{case}, run {run}"
+            );
+            assert!(harness.stored().contains_key("team/plain"));
+            assert_eq!(fake.stored_protections("team/ccid"), rule, "{case}");
+        }
+    }
 }
