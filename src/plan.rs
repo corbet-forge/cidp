@@ -39,7 +39,6 @@ pub(crate) struct ObservationInputs {
     /// a mirror): the synthetic off state, no reads.
     pub(crate) ci_off_archived: bool,
     pub(crate) ci_budget: u32,
-    pub(crate) protection_budget: u32,
     pub(crate) now: f64,
     pub(crate) probes_snapshot: BTreeMap<String, Probed>,
 }
@@ -710,11 +709,6 @@ impl<'a> Planner<'a> {
                 } else {
                     self.budget
                 },
-                protection_budget: if self.only.is_some() {
-                    u32::MAX
-                } else {
-                    self.protection_budget
-                },
                 now: (self.now)(),
                 probes_snapshot: if self.only.is_some() {
                     BTreeMap::new()
@@ -723,6 +717,16 @@ impl<'a> Planner<'a> {
                 },
             });
         }
+        // The protection budget is offered in the order of the items: as the serial path offers it, which in a plan
+        // is by name (see `run_repositories`).
+        if !self.apply {
+            items.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        let mut protection_left = if self.only.is_some() {
+            u32::MAX
+        } else {
+            self.protection_budget
+        };
         let (observed, failed) = crate::observe::observe_all(
             &gate,
             &move || (admin_maker)(),
@@ -732,12 +736,11 @@ impl<'a> Planner<'a> {
             } else {
                 self.budget
             },
-            if self.only.is_some() {
-                u32::MAX
-            } else {
-                self.protection_budget
-            },
+            &mut protection_left,
         )?;
+        if self.only.is_none() {
+            self.protection_budget = protection_left;
+        }
         // Merge probe entries serially, before save_probes.
         for obs in observed.values() {
             for (key, value) in &obs.entries {
@@ -749,11 +752,6 @@ impl<'a> Planner<'a> {
             .map(|o| o.ci.map_or(0, |c| c.requests))
             .sum();
         self.budget -= ci_spent.min(self.budget);
-        let other_spent: u32 = observed
-            .values()
-            .map(|o| o.requests.saturating_sub(o.ci.map_or(0, |c| c.requests)))
-            .sum();
-        self.protection_budget -= other_spent.min(self.protection_budget);
         // A selected repository that was not observed (its CI budget was
         // spent inside the observer) is budget-stopped, unrecorded; so is
         // one whose protection read stopped at the protection budget.

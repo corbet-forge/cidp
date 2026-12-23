@@ -152,6 +152,15 @@ fn rate_limited(response: &Response) -> bool {
             && header(&response.headers, "x-ratelimit-remaining").is_some_and(|v| v.trim() == "0"))
 }
 
+/// A slot of the gate, held for one exchange and given back when it ends, by a panic too.
+struct Slot<'a, H: Http>(&'a Adaptive<H>);
+
+impl<H: Http> Drop for Slot<'_, H> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 /// An AIMD transport over an inner [`Http`].
 pub struct Adaptive<H: Http> {
     inner: H,
@@ -249,10 +258,11 @@ impl<H: Http> Http for Adaptive<H> {
         let mut retries = 0u32;
         loop {
             self.acquire();
+            let slot = Slot(self);
             let started = self.clock.now();
             let outcome = self.inner.send(request);
             let latency = self.clock.now().saturating_duration_since(started);
-            self.release();
+            drop(slot);
 
             let event: Event = match &outcome {
                 Ok(response) => {

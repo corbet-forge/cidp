@@ -14,8 +14,9 @@ use crate::plan::Failure;
 use crate::plan::{CiState, ObservationInputs, Probed, CI_PROBE_TTL, CODE_MANIFESTS};
 use cidf::http::Http;
 use cidf::{Admin, Contents, EntryKind, RepositoryView};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// What one repository's observation produced.
 #[derive(Debug, Clone)]
@@ -32,8 +33,96 @@ pub struct Observed {
     pub history: Vec<String>,
     /// New probe-cache entries of this repository, merged serially.
     pub entries: Vec<(String, Probed)>,
-    /// Requests the observation spent (for the budgets).
-    pub requests: u32,
+}
+
+/// Where the requests of one contexts read are taken from. The serial path reads against a number of its own; a
+/// concurrent observer takes its share of the run's one protection budget in its turn.
+pub trait Purse {
+    /// What is left for this read. A concurrent observer waits here for its turn.
+    fn left(&mut self) -> u32;
+    /// Take `requests` of it, never more than `left` answered.
+    fn take(&mut self, requests: u32);
+}
+
+impl Purse for u32 {
+    fn left(&mut self) -> u32 {
+        *self
+    }
+    fn take(&mut self, requests: u32) {
+        *self -= requests;
+    }
+}
+
+/// The one protection budget of a run, offered to the repositories in the order of the items given to `observe_all`.
+struct SharedBudget {
+    queue: Mutex<Queue>,
+    moved: Condvar,
+}
+
+struct Queue {
+    left: u32,
+    /// The place whose turn it is.
+    turn: usize,
+    /// Places given up before their turn came.
+    gone: BTreeSet<usize>,
+}
+
+impl SharedBudget {
+    fn new(left: u32) -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                left,
+                turn: 0,
+                gone: BTreeSet::new(),
+            }),
+            moved: Condvar::new(),
+        }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One observer's place in the order. Dropping it gives the place up, however the observer ends (a panic too), so
+/// that no later one waits for it.
+struct Turn<'a> {
+    budget: &'a SharedBudget,
+    place: usize,
+}
+
+impl Purse for Turn<'_> {
+    fn left(&mut self) -> u32 {
+        let mut queue = self.budget.queue();
+        while queue.turn < self.place {
+            queue = self
+                .budget
+                .moved
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        queue.left
+    }
+
+    fn take(&mut self, requests: u32) {
+        self.budget.queue().left -= requests;
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.budget.queue();
+        queue.gone.insert(self.place);
+        loop {
+            let turn = queue.turn;
+            if !queue.gone.remove(&turn) {
+                break;
+            }
+            queue.turn += 1;
+        }
+        drop(queue);
+        self.budget.moved.notify_all();
+    }
 }
 
 /// The gating of the protection read (derived CI state, `ccid` and
@@ -130,15 +219,17 @@ pub fn observe_ci(
     ))
 }
 
-/// The rendered contexts alone, from a read-only snapshot. `budget` is the
-/// caller's remaining protection budget.
+/// The rendered contexts alone, from a read-only snapshot. `purse` holds the
+/// caller's remaining protection budget: the listing and one request per file are
+/// taken from it before the files are read, nothing where they do not fit or the
+/// answer is cached. It is given up before the files are read.
 pub fn observe_contexts(
     admin: &Admin,
     name: &str,
     repo: &RepositoryView,
     probes: &BTreeMap<String, Probed>,
     now: f64,
-    budget: u32,
+    mut purse: impl Purse,
 ) -> Result<ProbeOutcome<RenderedContexts>, Failure> {
     let key = format!(
         "pr:{}",
@@ -152,7 +243,7 @@ pub fn observe_contexts(
             }
         }
     }
-    if budget < 2 {
+    if purse.left() < 2 {
         return Ok((None, Vec::new(), 0));
     }
     let id = crate::plan::repo_id_pub(name)?;
@@ -165,11 +256,12 @@ pub fn observe_contexts(
             .collect(),
         _ => Vec::new(),
     };
-    let mut spent = 1u32;
-    if budget < 1 + files.len() as u32 {
+    let spent = 1 + files.len() as u32;
+    if purse.left() < spent {
         return Ok((None, Vec::new(), 0));
     }
-    spent += files.len() as u32;
+    purse.take(spent);
+    drop(purse);
     let mut workflows = Vec::new();
     for file in files {
         let path = format!(".forgejo/workflows/{file}");
@@ -211,18 +303,20 @@ pub fn observe_history(admin: &Admin, name: &str, oids: &[String]) -> Result<Vec
 /// protection read only when `protection_needed` says the gating above
 /// admits it and the contexts are non-empty, and the forbidden-commit
 /// reads. Reads take `admin` (shared, `Send + Sync` through its `Http`).
+/// `purse` is this repository's turn at the protection budget, given up as
+/// soon as its share is decided.
 pub fn observe_one(
     admin: &Admin,
     inputs: &ObservationInputs,
     probes: &BTreeMap<String, Probed>,
+    purse: impl Purse,
 ) -> Result<Observed, Failure> {
     let mut entries: Vec<(String, Probed)> = Vec::new();
-    let mut requests = 0u32;
     // The CI probe is taken exactly where the serial reconcile takes it:
     // for a first-party repository; an organization declared `"ci": false`
     // or a repository declared `settings.archived: true` gets the synthetic
     // off state without any read.
-    let (ci, ci_entries, ci_spent) = if inputs.ci_off_org || inputs.ci_off_archived {
+    let (ci, ci_entries, _) = if inputs.ci_off_org || inputs.ci_off_archived {
         (
             Some(CiState {
                 ccid: false,
@@ -246,7 +340,6 @@ pub fn observe_one(
         (None, Vec::new(), 0)
     };
     entries.extend(ci_entries);
-    requests += ci_spent;
 
     let mut contexts = None;
     let mut unreadable = Vec::new();
@@ -256,15 +349,8 @@ pub fn observe_one(
         for (k, v) in &entries {
             local.insert(k.clone(), v.clone());
         }
-        let (got, ctx_entries, spent) = observe_contexts(
-            admin,
-            &inputs.name,
-            &inputs.repo,
-            &local,
-            inputs.now,
-            inputs.protection_budget,
-        )?;
-        requests += spent;
+        let (got, ctx_entries, _) =
+            observe_contexts(admin, &inputs.name, &inputs.repo, &local, inputs.now, purse)?;
         entries.extend(ctx_entries);
         if let Some((ctx, files)) = got {
             unreadable = files;
@@ -273,17 +359,16 @@ pub fn observe_one(
             if non_empty {
                 let id = crate::plan::repo_id_pub(&inputs.name)?;
                 protections = Some(admin.branch_protections(&id)?);
-                requests += 1;
             }
         }
+    } else {
+        drop(purse);
     }
 
     let history = if inputs.forbidden.is_empty() {
         Vec::new()
     } else {
-        let present = observe_history(admin, &inputs.name, &inputs.forbidden)?;
-        requests += inputs.forbidden.len() as u32;
-        present
+        observe_history(admin, &inputs.name, &inputs.forbidden)?
     };
     Ok(Observed {
         ci,
@@ -292,7 +377,6 @@ pub fn observe_one(
         protections,
         history,
         entries,
-        requests,
     })
 }
 
@@ -311,12 +395,15 @@ pub fn observe_one(
 /// What the observers found, and the repositories whose observation failed (in name order).
 pub type Observations = (BTreeMap<String, Observed>, Vec<(String, Failure)>);
 
+/// `protection_budget` is the run's: the repositories take their share of it in
+/// the order of `items`, whatever order the workers finish in, and what is left
+/// stays in it. Only the reads of the contexts are taken from it.
 pub fn observe_all<H>(
     gate: &Arc<Adaptive<H>>,
     admin_for: &dyn Fn() -> Admin,
     items: Vec<ObservationInputs>,
     _ci_budget: u32,
-    _protection_budget: u32,
+    protection_budget: &mut u32,
 ) -> Result<Observations, Failure>
 where
     H: Http + Send + Sync + 'static,
@@ -324,9 +411,10 @@ where
     let (sender, receiver) = std::sync::mpsc::channel::<(String, Result<Observed, Failure>)>();
     let mut results: BTreeMap<String, Observed> = BTreeMap::new();
     let mut failed: Vec<(String, Failure)> = Vec::new();
+    let budget = SharedBudget::new(*protection_budget);
     std::thread::scope(|scope| -> Result<(), Failure> {
         let mut live = 0u32;
-        let mut items = items.into_iter();
+        let mut items = items.into_iter().enumerate();
         loop {
             // Wait for admission: while as many workers are live as the
             // gate currently admits, take one finished result.
@@ -342,16 +430,32 @@ where
                     Err(error) => failed.push((name, error)),
                 }
             }
-            let Some(inputs) = items.next() else {
+            let Some((place, inputs)) = items.next() else {
                 break;
             };
             let admin = admin_for();
             let probes = inputs.probes_snapshot.clone();
             let name = inputs.name.clone();
             let sender = sender.clone();
+            let turn = Turn {
+                budget: &budget,
+                place,
+            };
             scope.spawn(move || {
-                let outcome = observe_one(&admin, &inputs, &probes);
-                let _ = sender.send((name, outcome));
+                // A panic must still be answered, or the dispatcher waits for ever; it goes on afterwards.
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    observe_one(&admin, &inputs, &probes, turn)
+                }));
+                match outcome {
+                    Ok(outcome) => {
+                        let _ = sender.send((name, outcome));
+                    }
+                    Err(panic) => {
+                        let gone = Failure("an observer thread panicked".into());
+                        let _ = sender.send((name, Err(gone)));
+                        resume_unwind(panic);
+                    }
+                }
             });
             live += 1;
         }
@@ -370,6 +474,7 @@ where
         }
         Ok(())
     })?;
+    *protection_budget = budget.queue().left;
     failed.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((results, failed))
 }
