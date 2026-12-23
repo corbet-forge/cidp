@@ -852,14 +852,7 @@ fn may_be_pending(row: &Value) -> bool {
 fn good_row(row: &Value) -> bool {
     matches!(
         row["state"].as_str(),
-        Some(
-            "converged"
-                | "held-by-declaration"
-                | "empty"
-                | "excluded"
-                | "contributed-project"
-                | "skipped"
-        )
+        Some("converged" | "held-by-declaration" | "empty" | "excluded" | "contributed-project")
     )
 }
 
@@ -954,6 +947,14 @@ fn refused(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_missing_copy_or_a_flagged_organisation_is_not_stamped() {
+        for state in ["absent", "skipped"] {
+            assert!(!good_row(&json!({"state":state})), "{state}");
+        }
+        assert!(good_row(&json!({"state":"converged"})));
+    }
 
     #[test]
     fn a_whole_run_forgets_the_lag_of_copies_that_cannot_be_pending_any_more() {

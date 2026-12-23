@@ -1112,8 +1112,8 @@ fn now() -> Result<u64> {
 }
 
 /// Whether a report row of the native pass lets its repository be stamped: a standing state that only a change of the
-/// repository, its declaration or the run can move. A copy not created yet (`pending`), anything planned or blocked and a
-/// one-off event are looked at again the next run.
+/// repository, its declaration or the run can move. A copy not created yet (`pending`), one in a flagged organisation
+/// (`skipped`), anything planned or blocked and a one-off event are looked at again the next run.
 fn good_row(row: &Value) -> bool {
     matches!(
         row["state"].as_str(),
@@ -1127,7 +1127,6 @@ fn good_row(row: &Value) -> bool {
                 | "unmirrored"
                 | "foreign"
                 | "interval-drift"
-                | "skipped"
                 | "primary-elsewhere"
         )
     ) && row["failing"] != true
@@ -4021,6 +4020,13 @@ mod stamp_tests {
             failed || !good_row(&row),
             "pending leaves the run complete AND is good: it is stamped"
         );
+    }
+
+    #[test]
+    fn a_copy_in_a_flagged_organisation_is_not_stamped() {
+        let (row, _) = failure_row("any refusal", true, "o/r", "o/r");
+        assert_eq!(row["state"], "skipped");
+        assert!(!good_row(&row));
     }
 
     #[test]

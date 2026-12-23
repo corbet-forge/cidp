@@ -482,6 +482,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_repository_left_for_the_deadline_is_still_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut io = forge(5);
+        let (_, first) = run(dir.path(), &mut io, 1, usize::MAX, "o/r2");
+        assert_eq!(first.iter().filter(|r| r["state"] == "error").count(), 1);
+        // The next run is late from its first comparison on: the pass then only asks the book for the rows.
+        let mut book = Stamps::open(Some(dir.path()), "test", &["policy"]);
+        book.tap(&mut io, &source())
+            .send(get("/api/v1/repos/search?limit=50&page=1"))
+            .unwrap();
+        let rows: Vec<(String, String)> =
+            (0..5).map(|i| (format!("o/r{i}"), "row".into())).collect();
+        let report: Vec<Value> = book
+            .turns(&rows)
+            .iter()
+            .flat_map(|t| book.rows(&t.key))
+            .collect();
+        assert!(
+            report.iter().any(|r| r["source"] == "o/r2"),
+            "the failing repository has no row at all: {report:?}"
+        );
+    }
+
+    #[test]
     fn a_damaged_book_compares_everything() {
         for text in [
             "",
