@@ -308,18 +308,22 @@ pub fn observe_one(
 /// deterministic however the workers finish. A read failure in any
 /// worker fails the whole observation, exactly as a serial one fails
 /// the run.
+/// What the observers found, and the repositories whose observation failed (in name order).
+pub type Observations = (BTreeMap<String, Observed>, Vec<(String, Failure)>);
+
 pub fn observe_all<H>(
     gate: &Arc<Adaptive<H>>,
     admin_for: &dyn Fn() -> Admin,
     items: Vec<ObservationInputs>,
     _ci_budget: u32,
     _protection_budget: u32,
-) -> Result<BTreeMap<String, Observed>, Failure>
+) -> Result<Observations, Failure>
 where
     H: Http + Send + Sync + 'static,
 {
     let (sender, receiver) = std::sync::mpsc::channel::<(String, Result<Observed, Failure>)>();
     let mut results: BTreeMap<String, Observed> = BTreeMap::new();
+    let mut failed: Vec<(String, Failure)> = Vec::new();
     std::thread::scope(|scope| -> Result<(), Failure> {
         let mut live = 0u32;
         let mut items = items.into_iter();
@@ -331,7 +335,12 @@ where
                     .recv()
                     .map_err(|_| Failure("an observer thread vanished".into()))?;
                 live -= 1;
-                results.insert(name, outcome?);
+                match outcome {
+                    Ok(found) => {
+                        results.insert(name, found);
+                    }
+                    Err(error) => failed.push((name, error)),
+                }
             }
             let Some(inputs) = items.next() else {
                 break;
@@ -352,9 +361,15 @@ where
                 .recv()
                 .map_err(|_| Failure("an observer thread vanished".into()))?;
             live -= 1;
-            results.insert(name, outcome?);
+            match outcome {
+                Ok(found) => {
+                    results.insert(name, found);
+                }
+                Err(error) => failed.push((name, error)),
+            }
         }
         Ok(())
     })?;
-    Ok(results)
+    failed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((results, failed))
 }

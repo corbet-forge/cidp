@@ -42,6 +42,8 @@ mod tests;
 #[cfg(test)]
 mod tests_archived;
 #[cfg(test)]
+mod tests_failures;
+#[cfg(test)]
 mod tests_global;
 #[cfg(test)]
 mod tests_guards;
@@ -336,6 +338,19 @@ fn main() -> ExitCode {
     {
         return fail(e);
     }
+    // `--only` names are looked up before the first request to the forge. A name neither the declaration nor the
+    // placement knows (a repository that has just left them) is named and left out; the known ones are reconciled and the
+    // command exits 2. With no known name it is refused.
+    let (known, unknown) = known_names(&cli.only, &declaration, &placement);
+    if !unknown.is_empty() && matches!(cli.mode, Mode::Plan | Mode::Apply) {
+        let names = unknown.join(", ");
+        if known.is_empty() {
+            eprintln!("cidp: --only: in neither the declaration nor the placement: {names}");
+            return ExitCode::from(2);
+        }
+        eprintln!("cidp: --only: skipped, in neither the declaration nor the placement: {names}");
+        cli.only = known;
+    }
     match cli.mode {
         Mode::ForbiddenList => {
             print!("{}", validate::forbidden_list(&declaration));
@@ -360,6 +375,20 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Mode::Apply if !unknown.is_empty() => skipped_names(apply_mode(
+            &cli,
+            &declaration,
+            &placement,
+            &declaration_text,
+            &placement_text,
+        )),
+        Mode::Plan if !unknown.is_empty() => skipped_names(plan_mode(
+            &cli,
+            &declaration,
+            &placement,
+            &declaration_text,
+            &placement_text,
+        )),
         Mode::Apply => {
             // `--state-dir` is not consulted with `--only`: the verdict of a one-repository reconciliation would
             // stand for the whole forge, so a restricted run is a plain apply and exits with the script's code.
@@ -718,6 +747,26 @@ fn prepared(
     })
 }
 
+/// The `--only` names the declaration or the placement (declared, placed for copying, or a contributed fork) knows, in
+/// any case of letters, and the others.
+fn known_names(
+    only: &[String],
+    declaration: &Declaration,
+    placement: &Placement,
+) -> (Vec<String>, Vec<String>) {
+    let all: std::collections::HashSet<String> = declaration
+        .repositories
+        .keys()
+        .cloned()
+        .chain(placement.repositories.iter().map(|r| r.path.clone()))
+        .chain(placement.contributed_paths())
+        .map(|name| name.to_lowercase())
+        .collect();
+    only.iter()
+        .cloned()
+        .partition(|name| all.contains(&name.to_lowercase()))
+}
+
 /// The options of a run: the contributed projects of the placement, the state directory and the two request budgets.
 fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan::Options {
     let mut options = plan::Options::new(&placement.contributed_paths(), state_dir);
@@ -789,6 +838,17 @@ fn check_mode(cli: &Cli, declaration: &Declaration) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
+    }
+}
+
+/// The exit of a run that left unknown `--only` names out: 2, as the call asked for more than was done, unless the run
+/// itself failed (1).
+fn skipped_names(of_the_run: ExitCode) -> ExitCode {
+    let failed = format!("{of_the_run:?}") == format!("{:?}", ExitCode::FAILURE);
+    if failed {
+        of_the_run
+    } else {
+        ExitCode::from(2)
     }
 }
 

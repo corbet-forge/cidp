@@ -596,20 +596,27 @@ fn a_run_cut_after_two_writes_is_finished_by_the_next_without_repeating() {
             .map(|w| format!("{:?} {}", w.method, w.path))
             .collect()
     };
-    // run 1: the organization, the creation, then the third write is cut
+    // run 1: the organization, the creation, then the third write is cut. That ends the work of its repository only:
+    // the others are done, and the run fails at its end.
     assert!(run(&flaky).result.is_err());
-    assert_eq!(names(0), ["Patch /orgs/team", "Post /orgs/team/repos"]);
-    // run 2: what is left, once each. The object writes come with their repository (in name order).
+    assert_eq!(
+        names(0),
+        [
+            "Patch /orgs/team",
+            "Post /orgs/team/repos",
+            "Patch /repos/team/public",
+            "Put /repos/team/public/topics"
+        ]
+    );
+    // run 2: what is left, once each.
     flaky.fail_at.store(0, Ordering::SeqCst);
     run(&flaky).result.unwrap();
     assert_eq!(
-        names(2),
+        names(4),
         [
             "Patch /repos/team/deploy",
             "Post /repos/team/deploy/hooks",
-            "Post /repos/team/deploy/keys",
-            "Patch /repos/team/public",
-            "Put /repos/team/public/topics"
+            "Post /repos/team/deploy/keys"
         ]
     );
     // run 3: converged

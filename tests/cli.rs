@@ -10,7 +10,7 @@ fn run_in(args: &[&str], temp: &tempfile::TempDir) -> (i32, String) {
     let placement = temp.path().join("placement.json");
     std::fs::write(
         &declaration,
-        r#"{"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {}}"#,
+        r#"{"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {"team/tool": {"visibility": "public"}, "team/a": {"visibility": "public"}, "team/b": {"visibility": "public"}}}"#,
     )
     .unwrap();
     std::fs::write(&placement, r#"{"repositories": []}"#).unwrap();
@@ -84,6 +84,24 @@ fn a_well_formed_only_is_accepted() {
     }
 }
 
+/// A `--only` name the declaration and the placement do not know is left out and named; with no known name the call is
+/// refused (exit 2) before the token is read.
+#[test]
+fn an_unknown_only_name_is_skipped_and_without_a_known_one_refused() {
+    for mode in ["plan", "apply"] {
+        let (code, stderr) = run(&[mode, "--only", "team/gone", "other/x"]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.contains("team/gone, other/x") && !stderr.contains("skipped"),
+            "{stderr}"
+        );
+        // with a known one (in any case) the run goes on to the token, which is missing: it fails as a run
+        let (code, stderr) = run(&[mode, "--only", "team/gone", "Team/Tool"]);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stderr.contains("skipped, in neither"), "{stderr}");
+    }
+}
+
 /// A run that fails (here: no token) exits 1, never 2 (not ported) or 3 (drift).
 #[test]
 fn a_failed_run_exits_1() {
@@ -133,7 +151,7 @@ fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
     let placement = temp.path().join("placement.json");
     std::fs::write(
         &declaration,
-        r#"{"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {}}"#,
+        r#"{"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {"team/tool": {"visibility": "public"}, "team/a": {"visibility": "public"}, "team/b": {"visibility": "public"}}}"#,
     )
     .unwrap();
     std::fs::write(&placement, r#"{"repositories": []}"#).unwrap();

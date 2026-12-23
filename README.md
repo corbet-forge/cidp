@@ -67,8 +67,17 @@ limit the requests of one run; what a run does not reach is left to the next.
 An `apply` takes the repositories that changed since they were last probed (`updated_at` is not the one of a cached
 probe, or there is none) first, each with its reads and corrections, so that a budget or the time limit of a run cuts only
 what did not change. Among those that did not change, the oldest probe comes first, so budgets that cut every run still
-reach each repository in turn. A `plan` keeps name order. What a run did not reach is named: on standard error, and in the verdict's
-`status.json` under `unreached`.
+reach each repository in turn. A `plan` spends its probe budget in the same order (never probed or pushed since first, then
+the oldest probe). What a run did not reach is named: on standard error, and in the verdict's `status.json` under
+`unreached`. The repositories the CI probe budget left out are counted as `ci_unprobed`, in the summary line and in
+`status.json`: their Actions switches were not judged, whatever the rest says.
+
+The work of one repository that fails is reported (`{"repository", "failed"}`, and `failed` in `status.json`) and does not
+stop the others; the run fails at its end.
+
+`--only OWNER/REPO...` restricts `plan` and `apply` to the named repositories. A name neither the declaration nor the
+placement knows is named on standard error and left out, and the run exits 2; with no known name the call is refused
+(exit 2) before the forge is asked anything.
 
 With `--digests FILE`, a successful run records every clean repository's digest (written atomically, only on
 success), and the next run reads only the repositories it selects -- new, changed (its listing view, its declaration

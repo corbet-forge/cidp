@@ -11,7 +11,7 @@
 //! `advisory(limit=600)`): the script stops a run with a signal, which a thread cannot be stopped with, so on expiry
 //! the verdict is `failing` and the program exits, which ends the worker.
 use crate::obj;
-use crate::plan::{lock, Drift, Failure, Options, Planner, Unreached};
+use crate::plan::{lock, Drift, Failure, Judged, Options, Planner, Unreached};
 use crate::report::{self, Report};
 use serde_json::{json, Value};
 use std::any::Any;
@@ -119,6 +119,7 @@ pub(crate) fn advisory<F>(
     limit: Duration,
     now: impl Fn() -> i64 + Send + Sync + 'static,
     unreached: &Unreached,
+    judged: &Judged,
     run: F,
 ) -> String
 where
@@ -157,7 +158,17 @@ where
     if !unreached.is_empty() {
         eprintln!("cidp: not reached: {}", unreached.join(", "));
     }
-    publish(directory, state, now(), error, &drift, &unreached);
+    let unprobed = judged.unprobed.load(std::sync::atomic::Ordering::SeqCst);
+    let failed: Vec<String> = lock(&judged.failed).iter().take(20).cloned().collect();
+    publish(
+        directory,
+        state,
+        now(),
+        error,
+        &drift,
+        &unreached,
+        (unprobed, &failed),
+    );
     state.to_owned()
 }
 
@@ -173,8 +184,9 @@ fn publish(
     error: Option<String>,
     drift: &[Drift],
     unreached: &[String],
+    judged: (u32, &[String]),
 ) {
-    if let Err(e) = write_verdict(directory, state, at, error, drift, unreached) {
+    if let Err(e) = write_verdict(directory, state, at, error, drift, unreached, judged) {
         eprintln!(
             "cidp: the verdict could not be written to {}: {e}",
             directory.join("status.json").display()
@@ -195,6 +207,7 @@ fn write_verdict(
     error: Option<String>,
     drift: &[Drift],
     unreached: &[String],
+    (unprobed, failed): (u32, &[String]),
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(directory)?;
     let marker = directory.join("failing");
@@ -206,8 +219,15 @@ fn write_verdict(
             .open(&marker)?;
     }
     let mut verdict = obj! {"state" => state, "lastCheckedAt" => at};
+    // Their Actions switches were not judged by this run, whatever the state says.
+    if unprobed > 0 {
+        verdict.insert("ci_unprobed".into(), json!(unprobed));
+    }
     if let Some(error) = &error {
         verdict.insert("error".into(), json!(error));
+    }
+    if !failed.is_empty() {
+        verdict.insert("failed".into(), json!(failed));
     }
     if state == "drift" {
         let mut lines: Vec<Value> = drift.iter().take(20).map(|d| json!(describe(d))).collect();
@@ -250,46 +270,53 @@ pub(crate) struct Prepared {
 /// The verdict mode's run: the apply of the declaration, on a worker thread under [`LIMIT`], its verdict published
 /// in `directory`. A preparation that failed (no token) is the run's failure: `failing`, never a failed unit.
 pub(crate) fn advisory_apply(directory: PathBuf, prepared: Result<Prepared, String>) -> String {
-    let unreached = prepared
+    let (unreached, judged) = prepared
         .as_ref()
-        .map(|p| p.options.unreached.clone())
+        .map(|p| (p.options.unreached.clone(), p.options.judged.clone()))
         .unwrap_or_default();
-    advisory(&directory, LIMIT, system_now, &unreached, move || {
-        let prepared = prepared.map_err(Failure)?;
-        let Prepared {
-            declaration,
-            forge,
-            gate,
-            token,
-            options,
-        } = prepared;
-        // the second guard under the typed bodies: no write but a repository's creation may carry a visibility field
-        let http: std::sync::Arc<dyn cidf::http::Http> =
-            std::sync::Arc::new(crate::guard::NoVisibilityWrite(gate.clone()));
-        let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
-        let editor = cidf::editor(forge.clone(), http.clone(), Some(token.clone()));
-        let admin_maker: std::sync::Arc<dyn Fn() -> cidf::Admin + Send + Sync> = {
-            let forge = forge.clone();
-            let gate = gate.clone();
-            let token = token.clone();
-            std::sync::Arc::new(move || {
-                cidf::administer(
-                    forge.clone(),
-                    std::sync::Arc::new(crate::guard::NoVisibilityWrite(gate.clone())),
-                    Some(token.clone()),
-                )
-            })
-        };
-        let api: Box<dyn cidf::Api> =
-            cidf::connect(forge.clone(), http.clone(), Some(token.clone()));
-        let mut planner =
-            Planner::with_editor(&declaration, &admin, &editor, Report::stdout(), options)
-                .with_dispatcher(Box::new(move |repo, dispatch| {
-                    cidf::Api::dispatch_workflow(&*api, repo, dispatch)
-                }));
-        planner = planner.with_gate(gate, admin_maker);
-        planner.run().map(|(_, drift)| drift)
-    })
+    advisory(
+        &directory,
+        LIMIT,
+        system_now,
+        &unreached,
+        &judged,
+        move || {
+            let prepared = prepared.map_err(Failure)?;
+            let Prepared {
+                declaration,
+                forge,
+                gate,
+                token,
+                options,
+            } = prepared;
+            // the second guard under the typed bodies: no write but a repository's creation may carry a visibility field
+            let http: std::sync::Arc<dyn cidf::http::Http> =
+                std::sync::Arc::new(crate::guard::NoVisibilityWrite(gate.clone()));
+            let admin = cidf::administer(forge.clone(), http.clone(), Some(token.clone()));
+            let editor = cidf::editor(forge.clone(), http.clone(), Some(token.clone()));
+            let admin_maker: std::sync::Arc<dyn Fn() -> cidf::Admin + Send + Sync> = {
+                let forge = forge.clone();
+                let gate = gate.clone();
+                let token = token.clone();
+                std::sync::Arc::new(move || {
+                    cidf::administer(
+                        forge.clone(),
+                        std::sync::Arc::new(crate::guard::NoVisibilityWrite(gate.clone())),
+                        Some(token.clone()),
+                    )
+                })
+            };
+            let api: Box<dyn cidf::Api> =
+                cidf::connect(forge.clone(), http.clone(), Some(token.clone()));
+            let mut planner =
+                Planner::with_editor(&declaration, &admin, &editor, Report::stdout(), options)
+                    .with_dispatcher(Box::new(move |repo, dispatch| {
+                        cidf::Api::dispatch_workflow(&*api, repo, dispatch)
+                    }));
+            planner = planner.with_gate(gate, admin_maker);
+            planner.run().map(|(_, drift)| drift)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -376,6 +403,7 @@ mod tests {
                 LIMIT,
                 || 1234,
                 &Unreached::default(),
+                &Judged::default(),
                 planner_run(Arc::new(Moved) as Arc<dyn Http>),
             ),
             "failing"
@@ -397,6 +425,7 @@ mod tests {
                 Duration::from_millis(50),
                 || 0,
                 &Unreached::default(),
+                &Judged::default(),
                 planner_run(Arc::new(Slow) as Arc<dyn Http>),
             ),
             "failing"
@@ -412,6 +441,7 @@ mod tests {
                 LIMIT,
                 || 5678,
                 &Unreached::default(),
+                &Judged::default(),
                 planner_run(quiet.clone())
             ),
             "healthy"
@@ -435,6 +465,7 @@ mod tests {
                 LIMIT,
                 || 9,
                 &Unreached::default(),
+                &Judged::default(),
                 planner_run(drifting.clone())
             ),
             "drift"
@@ -455,6 +486,7 @@ mod tests {
                 LIMIT,
                 || 0,
                 &Unreached::default(),
+                &Judged::default(),
                 planner_run(quiet)
             ),
             "healthy"
@@ -542,6 +574,7 @@ mod tests {
                 LIMIT,
                 || 42,
                 &Unreached::default(),
+                &Judged::default(),
                 move || panic!("boom")
             ),
             "failing"
@@ -566,7 +599,14 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            advisory(dir, LIMIT, || 7, &Unreached::default(), move || Ok(drift)),
+            advisory(
+                dir,
+                LIMIT,
+                || 7,
+                &Unreached::default(),
+                &Judged::default(),
+                move || Ok(drift)
+            ),
             "drift"
         );
         let lines = read_verdict(dir)["drift"].as_array().unwrap().clone();
@@ -586,6 +626,7 @@ mod tests {
                 LIMIT,
                 || 7,
                 &Unreached::default(),
+                &Judged::default(),
                 move || { Err(Failure("x".repeat(400))) }
             ),
             "failing"

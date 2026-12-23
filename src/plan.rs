@@ -189,15 +189,23 @@ pub struct Options {
     /// The repositories the run has not finished yet, readable while it runs: what a run that is cut off did not
     /// reach. A run that ends leaves in it what its budgets did not reach.
     pub unreached: Unreached,
+    pub judged: Judged,
 }
 
 /// The names of the repositories a run did not reach.
 pub type Unreached = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;
 
-pub(crate) fn lock(
-    unreached: &Unreached,
-) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
-    unreached
+/// What a run could not judge, shared with the verdict.
+#[derive(Clone, Default)]
+pub struct Judged {
+    /// Repositories the CI probe budget did not reach: their Actions switches were not looked at.
+    pub unprobed: Arc<std::sync::atomic::AtomicU32>,
+    /// Repositories whose work failed, in the order it did. The others were still done.
+    pub failed: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+pub(crate) fn lock<T>(shared: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -224,6 +232,7 @@ impl Options {
             observe_concurrently: false,
             only: None,
             unreached: Unreached::default(),
+            judged: Judged::default(),
         }
     }
 }
@@ -271,6 +280,12 @@ pub struct Planner<'a> {
     budget_stopped: HashSet<String>,
     /// See [`Options::unreached`].
     unreached: Unreached,
+    /// See [`Options::judged`].
+    judged: Judged,
+    /// The first failure of a repository's work: the run fails with it at its end.
+    failure: Option<Failure>,
+    /// The repositories whose work failed: nothing more is derived for them in this run.
+    failed_names: HashSet<String>,
     /// `--only`: the named repositories (lower case), for membership; `None` is a full run.
     only: Option<HashSet<String>>,
     /// `--only`: the named repositories (lower case) in command-line order,
@@ -390,6 +405,9 @@ impl<'a> Planner<'a> {
             changed_repos: HashSet::new(),
             budget_stopped: HashSet::new(),
             unreached: options.unreached,
+            judged: options.judged,
+            failure: None,
+            failed_names: HashSet::new(),
             gate: None,
             admin_maker: None,
             apply: false,
@@ -472,6 +490,29 @@ impl<'a> Planner<'a> {
         });
         self.report
             .line(&obj! {"repository" => name, "state" => "absent", "refused" => refused});
+    }
+
+    /// One repository's work: its failure is reported and kept, and does not stop the others.
+    pub(crate) fn isolated(&mut self, name: &str, work: impl FnOnce(&mut Self) -> Result<()>) {
+        if let Err(error) = work(self) {
+            self.repository_failed(name, error);
+        }
+    }
+
+    fn repository_failed(&mut self, name: &str, error: Failure) {
+        let text: String = error.0.chars().take(300).collect();
+        self.report
+            .line(&obj! {"repository" => name, "failed" => text});
+        if self.failed_names.insert(name.to_owned()) {
+            lock(&self.judged.failed).push(name.to_owned());
+        }
+        self.failure.get_or_insert(error);
+    }
+
+    fn not_probed(&self) {
+        self.judged
+            .unprobed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// `--only`: is `name` one of the named repositories (any case)?
@@ -682,7 +723,7 @@ impl<'a> Planner<'a> {
                 },
             });
         }
-        let observed = crate::observe::observe_all(
+        let (observed, failed) = crate::observe::observe_all(
             &gate,
             &move || (admin_maker)(),
             items,
@@ -716,8 +757,11 @@ impl<'a> Planner<'a> {
         // A selected repository that was not observed (its CI budget was
         // spent inside the observer) is budget-stopped, unrecorded; so is
         // one whose protection read stopped at the protection budget.
+        for (name, error) in failed {
+            self.repository_failed(&name, error);
+        }
         for name in selected {
-            if !observed.contains_key(name) {
+            if !observed.contains_key(name) && !self.failed_names.contains(name) {
                 self.budget_stopped.insert(name.clone());
             }
         }
@@ -998,24 +1042,26 @@ impl<'a> Planner<'a> {
         !ci_off && self.first_party(name, repo, owners)
     }
 
-    /// The order in which an apply reads what did not change: never probed first, then the oldest probe, so that a budget
-    /// that cuts every run reaches every repository in turn. Name order within equals.
-    fn oldest_probe_first(
-        &self,
-        names: &mut [String],
-        repos: &BTreeMap<String, RepositoryView>,
-        owners: &HashSet<&str>,
-    ) {
-        let probed_at = |name: &String| {
+    /// The order in which the probe budget is spent: never probed or pushed since first, then the oldest answer. By name,
+    /// the same early repositories would take the budget in every run that comes after the cache expired, and the late
+    /// ones would never be probed. Name order within equals.
+    fn oldest_probe_first(&self, names: &mut [String], repos: &BTreeMap<String, RepositoryView>) {
+        let key = |name: &String| {
             let repo = &repos[name];
-            let key = repo.id.map_or_else(|| name.clone(), |id| id.to_string());
-            match self.probes.get(&key) {
-                Some(Probed::Ci(seen)) => seen.time,
-                _ if self.probes_ci(name, repo, owners) => f64::NEG_INFINITY,
-                _ => f64::INFINITY,
+            let id = repo.id.map_or_else(|| name.clone(), |id| id.to_string());
+            match self.probes.get(&id) {
+                Some(Probed::Ci(seen)) if seen.at == repo.updated_at => (1u8, seen.time),
+                _ => (0u8, 0.0),
             }
         };
-        names.sort_by(|a, b| probed_at(a).total_cmp(&probed_at(b)).then_with(|| a.cmp(b)));
+        names.sort_by(|a, b| {
+            let (a_key, b_key) = (key(a), key(b));
+            a_key
+                .0
+                .cmp(&b_key.0)
+                .then_with(|| a_key.1.total_cmp(&b_key.1))
+                .then_with(|| a.cmp(b))
+        });
     }
 
     /// The plan for the organizations and the repositories. Returns the number of changes and the drift.
@@ -1084,35 +1130,38 @@ impl<'a> Planner<'a> {
                 }
                 continue;
             }
-            match self.admin.probe_repository(&repo_id(name)?)? {
-                Probe::Absent => {
-                    if let Some(editor) = self.editor {
-                        let id = repo_id(name)?;
-                        let private = entry.visibility == Visibility::Private;
-                        let description = entry
-                            .setting("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        editor.create_repository(
-                            &id.owner,
-                            &NewRepository::new(id.name.as_str(), private, description),
-                        )?;
-                        let made = self.admin.repository_view(&id)?.ok_or_else(|| {
-                            Failure(format!(
-                                "the repository {name} is not there after its creation"
-                            ))
-                        })?;
-                        repos.insert(name.clone(), made);
+            self.isolated(name, |this| {
+                match this.admin.probe_repository(&repo_id(name)?)? {
+                    Probe::Absent => {
+                        if let Some(editor) = this.editor {
+                            let id = repo_id(name)?;
+                            let private = entry.visibility == Visibility::Private;
+                            let description = entry
+                                .setting("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            editor.create_repository(
+                                &id.owner,
+                                &NewRepository::new(id.name.as_str(), private, description),
+                            )?;
+                            let made = this.admin.repository_view(&id)?.ok_or_else(|| {
+                                Failure(format!(
+                                    "the repository {name} is not there after its creation"
+                                ))
+                            })?;
+                            repos.insert(name.clone(), made);
+                        }
+                        this.change(obj! {"action" => "create", "repository" => name});
                     }
-                    self.change(obj! {"action" => "create", "repository" => name});
+                    Probe::Moved(location) => {
+                        this.absent_renamed(name, &location.unwrap_or_default());
+                    }
+                    Probe::Found(existing) => {
+                        repos.insert(name.clone(), *existing);
+                    }
                 }
-                Probe::Moved(location) => {
-                    self.absent_renamed(name, &location.unwrap_or_default());
-                }
-                Probe::Found(existing) => {
-                    repos.insert(name.clone(), *existing);
-                }
-            }
+                Ok(())
+            });
         }
 
         // Visibility: compared and reported. Undeclared organizations and repositories are declared private.
@@ -1148,6 +1197,7 @@ impl<'a> Planner<'a> {
             for name in &self.only_order {
                 if !renamed.contains(name.as_str())
                     && !repos.keys().any(|r| r.to_lowercase() == *name)
+                    && !self.failed_names.iter().any(|r| r.to_lowercase() == *name)
                 {
                     self.report
                         .line(&obj! {"repository" => name, "state" => "absent"});
@@ -1186,8 +1236,8 @@ impl<'a> Planner<'a> {
             // The budgets are spent in this order.
             let mut order: Vec<String> = pass.iter().cloned().collect();
             order.sort();
-            if !changed_pass && self.apply && self.only.is_none() {
-                self.oldest_probe_first(&mut order, &repos, &owners);
+            if !changed_pass && self.only.is_none() {
+                self.oldest_probe_first(&mut order, &repos);
             }
             // The concurrent observation (when on) runs before the serial reconcile of the pass, so that the
             // per-repository lines keep the order of the script; the serial path reads where it reconciles.
@@ -1228,27 +1278,30 @@ impl<'a> Planner<'a> {
                 // Forbidden commits: in a public repository private history; in any repository the commits a history
                 // rewrite removed, which must never come back through an old clone. Reported as drift on every run for
                 // a selected repository (its observation carries them when the reads ran concurrently).
-                if !selected.contains(name) {
+                if !selected.contains(name) || self.failed_names.contains(name) {
                     continue;
                 }
-                let present = if let Some(obs) = self.observed.get(name) {
-                    obs.history.clone()
-                } else {
-                    let oids = declared_repos.get(name).map_or(&[][..], |r| r.forbidden());
-                    if oids.is_empty() {
-                        Vec::new()
+                self.isolated(name, |this| {
+                    let present = if let Some(obs) = this.observed.get(name) {
+                        obs.history.clone()
                     } else {
-                        self.history_present(name, oids)?
-                    }
-                };
-                if !present.is_empty() {
-                    let kind = if live == "public" {
-                        "private-history"
-                    } else {
-                        "forbidden-history"
+                        let oids = declared_repos.get(name).map_or(&[][..], |r| r.forbidden());
+                        if oids.is_empty() {
+                            Vec::new()
+                        } else {
+                            this.history_present(name, oids)?
+                        }
                     };
-                    self.found(kind, obj! {"repository" => name, "commits" => present});
-                }
+                    if !present.is_empty() {
+                        let kind = if live == "public" {
+                            "private-history"
+                        } else {
+                            "forbidden-history"
+                        };
+                        this.found(kind, obj! {"repository" => name, "commits" => present});
+                    }
+                    Ok(())
+                });
             }
 
             // CI is derived, not declared: Actions are on exactly where the default branch carries `.ci/ccid.toml`, and the
@@ -1262,7 +1315,7 @@ impl<'a> Planner<'a> {
             } else {
                 self.budget
             };
-            let mut pass_derived: BTreeMap<String, CiState> = BTreeMap::new();
+            let mut pass_derived: IndexMap<String, CiState> = IndexMap::new();
             for name in &order {
                 let repo = &repos[name];
                 if self.only.is_some() && !self.only_named(name) {
@@ -1300,19 +1353,29 @@ impl<'a> Planner<'a> {
                     );
                     continue;
                 }
-                if !self.first_party(name, repo, &owners) {
+                if !self.first_party(name, repo, &owners) || self.failed_names.contains(name) {
                     continue;
                 }
                 if let Some(obs) = self.observed.get(name) {
                     if let Some(state) = obs.ci {
                         // the observer's requests were charged to the run's budget when it finished
                         pass_derived.insert(name.clone(), state);
+                    } else {
+                        self.not_probed();
                     }
                     continue;
                 }
-                let Some(state) = self.ci_state(name, repo, budget)? else {
-                    self.budget_stopped.insert(name.clone());
-                    continue;
+                let state = match self.ci_state(name, repo, budget) {
+                    Ok(Some(state)) => state,
+                    Ok(None) => {
+                        self.budget_stopped.insert(name.clone());
+                        self.not_probed();
+                        continue;
+                    }
+                    Err(error) => {
+                        self.repository_failed(name, error);
+                        continue;
+                    }
                 };
                 if self.only.is_none() {
                     budget -= state.requests;
@@ -1344,7 +1407,7 @@ impl<'a> Planner<'a> {
                 if entry.is_none() {
                     let mut wanted = IndexMap::new();
                     wanted.insert("has_actions".to_owned(), Value::Bool(state.ccid));
-                    self.settings(name, &wanted, &repos[name])?;
+                    self.isolated(name, |this| this.settings(name, &wanted, &repos[name]));
                 }
             }
 
@@ -1361,46 +1424,52 @@ impl<'a> Planner<'a> {
                 let Some(live) = repos.get(name) else {
                     continue;
                 };
-                let mut wanted: IndexMap<String, Value> =
-                    entry.settings.clone().unwrap_or_default();
-                if let Some(state) = pass_derived.get(name) {
-                    wanted
-                        .entry("has_actions".to_owned())
-                        .or_insert(Value::Bool(state.ccid));
-                }
-                // `archived`: a repository declared archived is made read-only LAST (after its topics, hooks, deploy keys
-                // and branch protections are right), and once it is archived on the forge its
-                // other state is left alone: Forgejo answers HTTP 423 to every write on an archived repository, so a
-                // reconcile that kept writing would fail on it every run. Declared `archived: false` lifts the archive
-                // FIRST, so the rest can be written again. The final `{archived: true}` step is compared with the live
-                // view of the search listing, stale on purpose, like the script this program replaces.
-                let archived = wanted.shift_remove("archived").and_then(|v| v.as_bool());
-                if archived == Some(false) {
-                    let lift: IndexMap<String, Value> =
-                        IndexMap::from([("archived".to_owned(), Value::Bool(false))]);
-                    self.settings(name, &lift, live)?;
-                }
-                let frozen = archived == Some(true) && live.archived;
-                self.settings(name, &wanted, live)?;
-                if !frozen {
-                    if let Some(topics) = &entry.topics {
-                        self.topics(name, topics, live)?;
+                self.isolated(name, |this| {
+                    let mut wanted: IndexMap<String, Value> =
+                        entry.settings.clone().unwrap_or_default();
+                    if let Some(state) = pass_derived.get(name) {
+                        wanted
+                            .entry("has_actions".to_owned())
+                            .or_insert(Value::Bool(state.ccid));
                     }
-                    if let Some(hooks) = &entry.hooks {
-                        self.hooks(name, hooks)?;
+                    // `archived`: a repository declared archived is made read-only LAST (after its topics, hooks, deploy keys
+                    // and branch protections are right), and once it is archived on the forge its
+                    // other state is left alone: Forgejo answers HTTP 423 to every write on an archived repository, so a
+                    // reconcile that kept writing would fail on it every run. Declared `archived: false` lifts the archive
+                    // FIRST, so the rest can be written again. The final `{archived: true}` step is compared with the live
+                    // view of the search listing, stale on purpose, like the script this program replaces.
+                    let archived = wanted.shift_remove("archived").and_then(|v| v.as_bool());
+                    if archived == Some(false) {
+                        let lift: IndexMap<String, Value> =
+                            IndexMap::from([("archived".to_owned(), Value::Bool(false))]);
+                        this.settings(name, &lift, live)?;
                     }
-                    if let Some(keys) = &entry.deploy_keys {
-                        self.deploy_keys(name, keys)?;
+                    let frozen = archived == Some(true) && live.archived;
+                    this.settings(name, &wanted, live)?;
+                    if !frozen {
+                        if let Some(topics) = &entry.topics {
+                            this.topics(name, topics, live)?;
+                        }
+                        if let Some(hooks) = &entry.hooks {
+                            this.hooks(name, hooks)?;
+                        }
+                        if let Some(keys) = &entry.deploy_keys {
+                            this.deploy_keys(name, keys)?;
+                        }
+                        if let Some(protections) = &entry.branch_protections {
+                            this.branch_protections(name, protections)?;
+                        }
                     }
-                    if let Some(protections) = &entry.branch_protections {
-                        self.branch_protections(name, protections)?;
+                    if archived == Some(true) {
+                        let archive: IndexMap<String, Value> =
+                            IndexMap::from([("archived".to_owned(), Value::Bool(true))]);
+                        this.settings(name, &archive, live)?;
                     }
-                }
-                if archived == Some(true) {
-                    let archive: IndexMap<String, Value> =
-                        IndexMap::from([("archived".to_owned(), Value::Bool(true))]);
-                    self.settings(name, &archive, live)?;
-                }
+                    Ok(())
+                });
+            }
+            if !self.apply {
+                order.sort();
             }
             self.derived_protections(&repos, &order, &pass_derived)?;
             self.save_probes();
@@ -1413,7 +1482,9 @@ impl<'a> Planner<'a> {
             crate::org_objects::org_actions_secrets(self, &live_orgs)?;
         }
         // Record digests only after a successful run (exit 0 or 3).
-        self.record_digests(&repos, &selected, &stored_digests, &derived)?;
+        if self.failure.is_none() {
+            self.record_digests(&repos, &selected, &stored_digests, &derived)?;
+        }
         let mut stopped = lock(&self.unreached);
         *stopped = self.budget_stopped.iter().cloned().collect();
         if !stopped.is_empty() {
@@ -1424,9 +1495,20 @@ impl<'a> Planner<'a> {
             );
         }
         drop(stopped);
-        self.report.line(
-            &obj! {"changes" => self.changes, "drift" => self.drift.len(), "apply" => self.apply},
-        );
+        // A repository the budget did not reach was not judged: say so, or "changes 0" reads as "all switches right".
+        let mut summary =
+            obj! {"changes" => self.changes, "drift" => self.drift.len(), "apply" => self.apply};
+        let unprobed = self
+            .judged
+            .unprobed
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if unprobed > 0 && self.only.is_none() {
+            summary.insert("ci_unprobed".to_owned(), json!(unprobed));
+        }
+        self.report.line(&summary);
+        if let Some(failure) = self.failure.take() {
+            return Err(failure);
+        }
         Ok((self.changes, self.drift.clone()))
     }
 
@@ -1484,9 +1566,8 @@ impl<'a> Planner<'a> {
         &mut self,
         repos: &BTreeMap<String, RepositoryView>,
         order: &[String],
-        derived: &BTreeMap<String, CiState>,
+        derived: &IndexMap<String, CiState>,
     ) -> Result<()> {
-        let declared = &self.declaration.repositories;
         // The repository before this one: finished, so no longer unreached unless a budget stopped it.
         let mut previous: Option<&String> = None;
         for (name, state) in order.iter().filter_map(|n| derived.get_key_value(n)) {
@@ -1495,102 +1576,113 @@ impl<'a> Planner<'a> {
                     lock(&self.unreached).remove(done);
                 }
             }
-            if self.only.is_some() && !self.only_named(name) {
-                continue;
-            }
-            let entry = declared.get(name);
-            // A repository declared archived is archived by the end of the run's writes, and the forge answers 423 to a
-            // protection write on an archived repository: it is left out even while it is not archived yet.
-            let skipped = entry.is_some_and(|e| {
-                e.branch_protections.is_some()
-                    || e.derived_protection == Some(Value::Bool(false))
-                    || e.setting("archived") == Some(&Value::Bool(true))
-            });
-            if !(state.ccid && state.workflows) || skipped {
-                continue;
-            }
-            if crate::observe::protection_gated(Some(*state), skipped).is_none() {
-                continue;
-            }
-            let Some(repo) = repos.get(name) else {
-                continue;
-            };
-            // The observation already took the contexts and the protection
-            // read when the gating admitted it; the serial path reads them
-            // here (the same gating, the same reads).
-            let unreadable = self.observed.get(name).map(|obs| obs.unreadable.clone());
-            self.unreadable_workflows(name, &unreadable.unwrap_or_default());
-            let (contexts, observed_rule) = if let Some(obs) = self.observed.get(name) {
-                match (&obs.contexts, &obs.protections) {
-                    (Some(ctx), Some(rules)) => {
-                        let branch = repo.default_branch.clone();
-                        (
-                            ctx.clone(),
-                            rules.iter().find(|r| r.rule_name == branch).cloned(),
-                        )
-                    }
-                    _ => continue,
+            self.isolated(name, |this| this.derived_protection(name, *state, repos));
+        }
+        Ok(())
+    }
+
+    /// The derived correction of one repository's existing rule.
+    fn derived_protection(
+        &mut self,
+        name: &String,
+        state: CiState,
+        repos: &BTreeMap<String, RepositoryView>,
+    ) -> Result<()> {
+        let declared = &self.declaration.repositories;
+        if self.only.is_some() && !self.only_named(name) {
+            return Ok(());
+        }
+        let entry = declared.get(name);
+        // A repository declared archived is archived by the end of the run's writes, and the forge answers 423 to a
+        // protection write on an archived repository: it is left out even while it is not archived yet.
+        let skipped = entry.is_some_and(|e| {
+            e.branch_protections.is_some()
+                || e.derived_protection == Some(Value::Bool(false))
+                || e.setting("archived") == Some(&Value::Bool(true))
+        });
+        if !(state.ccid && state.workflows) || skipped {
+            return Ok(());
+        }
+        if crate::observe::protection_gated(Some(state), skipped).is_none() {
+            return Ok(());
+        }
+        let Some(repo) = repos.get(name) else {
+            return Ok(());
+        };
+        // The observation already took the contexts and the protection
+        // read when the gating admitted it; the serial path reads them
+        // here (the same gating, the same reads).
+        let unreadable = self.observed.get(name).map(|obs| obs.unreadable.clone());
+        self.unreadable_workflows(name, &unreadable.unwrap_or_default());
+        let (contexts, observed_rule) = if let Some(obs) = self.observed.get(name) {
+            match (&obs.contexts, &obs.protections) {
+                (Some(ctx), Some(rules)) => {
+                    let branch = repo.default_branch.clone();
+                    (
+                        ctx.clone(),
+                        rules.iter().find(|r| r.rule_name == branch).cloned(),
+                    )
                 }
-            } else {
-                let Some((contexts, unreadable)) = self.pr_contexts(name, repo)? else {
-                    self.budget_stopped.insert(name.clone());
-                    continue;
-                };
-                self.unreadable_workflows(name, &unreadable);
-                if contexts.is_empty() {
-                    continue;
-                }
-                let id = repo_id(name)?;
-                let branch = repo.default_branch.clone();
-                let rule = self
-                    .admin
-                    .branch_protections(&id)?
-                    .into_iter()
-                    .find(|p| p.rule_name == branch);
-                (contexts, rule)
+                _ => return Ok(()),
+            }
+        } else {
+            let Some((contexts, unreadable)) = self.pr_contexts(name, repo)? else {
+                self.budget_stopped.insert(name.clone());
+                return Ok(());
             };
+            self.unreadable_workflows(name, &unreadable);
+            if contexts.is_empty() {
+                return Ok(());
+            }
             let id = repo_id(name)?;
             let branch = repo.default_branch.clone();
-            // no protection is ever CREATED here: a protected branch refuses force pushes and deletion, and nobody gave
-            // that up (the run enforces the jobs itself where there is none)
-            let Some(rule) = observed_rule else {
-                continue;
-            };
-            if rule.enable_merge_whitelist
-                || rule.enable_push_whitelist
-                || !rule.protected_file_patterns.is_empty()
-            {
-                continue;
-            }
-            let wanted: std::collections::BTreeSet<&String> = contexts.iter().collect();
-            let live: std::collections::BTreeSet<&String> =
-                rule.status_check_contexts.iter().collect();
-            if rule.enable_status_check == Some(true) && live == wanted {
-                continue;
-            }
-            if let Some(editor) = self.editor {
-                // enable_push carries its LIVE value (the forge ignores some fields of a PATCH without it): the push
-                // setting is sent back unchanged, never changed.
-                editor.edit_status_checks(
-                    &id,
-                    &branch,
-                    &StatusChecksEdit {
-                        enable_push: rule.enable_push,
-                        enable_status_check: true,
-                        status_check_contexts: contexts.clone(),
-                    },
-                )?;
-                self.written.insert(name.clone());
-            }
-            let mut was = rule.status_check_contexts.clone();
-            was.sort();
-            self.change(obj! {
+            let rule = self
+                .admin
+                .branch_protections(&id)?
+                .into_iter()
+                .find(|p| p.rule_name == branch);
+            (contexts, rule)
+        };
+        let id = repo_id(name)?;
+        let branch = repo.default_branch.clone();
+        // no protection is ever CREATED here: a protected branch refuses force pushes and deletion, and nobody gave
+        // that up (the run enforces the jobs itself where there is none)
+        let Some(rule) = observed_rule else {
+            return Ok(());
+        };
+        if rule.enable_merge_whitelist
+            || rule.enable_push_whitelist
+            || !rule.protected_file_patterns.is_empty()
+        {
+            return Ok(());
+        }
+        let wanted: std::collections::BTreeSet<&String> = contexts.iter().collect();
+        let live: std::collections::BTreeSet<&String> = rule.status_check_contexts.iter().collect();
+        if rule.enable_status_check == Some(true) && live == wanted {
+            return Ok(());
+        }
+        if let Some(editor) = self.editor {
+            // enable_push carries its LIVE value (the forge ignores some fields of a PATCH without it): the push
+            // setting is sent back unchanged, never changed.
+            editor.edit_status_checks(
+                &id,
+                &branch,
+                &StatusChecksEdit {
+                    enable_push: rule.enable_push,
+                    enable_status_check: true,
+                    status_check_contexts: contexts.clone(),
+                },
+            )?;
+            self.written.insert(name.clone());
+        }
+        let mut was = rule.status_check_contexts.clone();
+        was.sort();
+        self.change(obj! {
                 "repository" => name, "change" => "branch-protection-derived-update", "rule" => branch,
                 "push" => "untouched",
                 "was" => obj! {"enable_status_check" => rule.enable_status_check, "status_check_contexts" => was},
                 "to" => obj! {"enable_status_check" => true, "status_check_contexts" => contexts}
             });
-        }
         Ok(())
     }
 

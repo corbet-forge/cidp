@@ -167,6 +167,7 @@ fn a_run_cut_by_its_time_limit_names_the_repositories_it_did_not_reach() {
             Duration::from_secs(3),
             || 1,
             &unreached,
+            &Default::default(),
             run
         ),
         "failing"
