@@ -595,7 +595,7 @@ impl<'a> Planner<'a> {
     fn observe_selected(
         &mut self,
         repos: &BTreeMap<String, RepositoryView>,
-        selected: &HashSet<String>,
+        selected: &[String],
         live_orgs: &BTreeMap<String, cidf::Organization>,
     ) -> Result<()> {
         let Some(gate) = self.gate.clone() else {
@@ -624,10 +624,7 @@ impl<'a> Planner<'a> {
         } else {
             self.budget
         };
-        for name in repos.keys() {
-            if !selected.contains(name) {
-                continue;
-            }
+        for name in selected {
             let repo = &repos[name];
             let owner = name.split('/').next().unwrap_or_default();
             let ci_off_org = self.declaration.organizations.get(owner).and_then(|o| o.ci)
@@ -646,7 +643,7 @@ impl<'a> Planner<'a> {
                 .repositories
                 .get(name)
                 .map_or_else(Vec::new, |r| r.forbidden().to_vec());
-            // Budgets in name order: once spent, no further repository is
+            // Budgets in the given order: once spent, no further repository is
             // admitted (it is not observed, not reconciled for what needed
             // the reads, and not recorded).
             let key = repo.id.map_or_else(|| name.clone(), |id| id.to_string());
@@ -972,16 +969,7 @@ impl<'a> Planner<'a> {
         repos
             .iter()
             .filter(|(name, repo)| {
-                let owner = name.split('/').next().unwrap_or_default();
-                let ci_off = !repo.mirror
-                    && (self.declaration.organizations.get(owner).and_then(|o| o.ci) == Some(false)
-                        || self
-                            .declaration
-                            .repositories
-                            .get(*name)
-                            .and_then(|r| r.setting("archived"))
-                            == Some(&Value::Bool(true)));
-                if ci_off || !self.first_party(name, repo, owners) {
+                if !self.probes_ci(name, repo, owners) {
                     return false;
                 }
                 let key = repo
@@ -993,6 +981,41 @@ impl<'a> Planner<'a> {
             })
             .map(|(name, _)| name.clone())
             .collect()
+    }
+
+    /// Whether an apply reads this repository's CI files: first-party, and neither its organization nor its own entry
+    /// turns CI off.
+    fn probes_ci(&self, name: &str, repo: &RepositoryView, owners: &HashSet<&str>) -> bool {
+        let owner = name.split('/').next().unwrap_or_default();
+        let ci_off = !repo.mirror
+            && (self.declaration.organizations.get(owner).and_then(|o| o.ci) == Some(false)
+                || self
+                    .declaration
+                    .repositories
+                    .get(name)
+                    .and_then(|r| r.setting("archived"))
+                    == Some(&Value::Bool(true)));
+        !ci_off && self.first_party(name, repo, owners)
+    }
+
+    /// The order in which an apply reads what did not change: never probed first, then the oldest probe, so that a budget
+    /// that cuts every run reaches every repository in turn. Name order within equals.
+    fn oldest_probe_first(
+        &self,
+        names: &mut [String],
+        repos: &BTreeMap<String, RepositoryView>,
+        owners: &HashSet<&str>,
+    ) {
+        let probed_at = |name: &String| {
+            let repo = &repos[name];
+            let key = repo.id.map_or_else(|| name.clone(), |id| id.to_string());
+            match self.probes.get(&key) {
+                Some(Probed::Ci(seen)) => seen.time,
+                _ if self.probes_ci(name, repo, owners) => f64::NEG_INFINITY,
+                _ => f64::INFINITY,
+            }
+        };
+        names.sort_by(|a, b| probed_at(a).total_cmp(&probed_at(b)).then_with(|| a.cmp(b)));
     }
 
     /// The plan for the organizations and the repositories. Returns the number of changes and the drift.
@@ -1156,14 +1179,24 @@ impl<'a> Planner<'a> {
             .cloned()
             .collect();
         let mut derived: BTreeMap<String, CiState> = BTreeMap::new();
-        for pass in [first, rest] {
+        for (changed_pass, pass) in [(true, first), (false, rest)] {
             if pass.is_empty() {
                 continue;
+            }
+            // The budgets are spent in this order.
+            let mut order: Vec<String> = pass.iter().cloned().collect();
+            order.sort();
+            if !changed_pass && self.apply && self.only.is_none() {
+                self.oldest_probe_first(&mut order, &repos, &owners);
             }
             // The concurrent observation (when on) runs before the serial reconcile of the pass, so that the
             // per-repository lines keep the order of the script; the serial path reads where it reconciles.
             if self.observe_concurrently {
-                let wanted: HashSet<String> = selected.intersection(&pass).cloned().collect();
+                let wanted: Vec<String> = order
+                    .iter()
+                    .filter(|name| selected.contains(*name))
+                    .cloned()
+                    .collect();
                 self.observe_selected(&repos, &wanted, &live_orgs)?;
             }
             for (name, repo) in &repos {
@@ -1230,8 +1263,9 @@ impl<'a> Planner<'a> {
                 self.budget
             };
             let mut pass_derived: BTreeMap<String, CiState> = BTreeMap::new();
-            for (name, repo) in &repos {
-                if !pass.contains(name) || (self.only.is_some() && !self.only_named(name)) {
+            for name in &order {
+                let repo = &repos[name];
+                if self.only.is_some() && !self.only_named(name) {
                     continue;
                 }
                 if self.walk_on() && !selected.contains(name) {
@@ -1368,7 +1402,7 @@ impl<'a> Planner<'a> {
                     self.settings(name, &archive, live)?;
                 }
             }
-            self.derived_protections(&repos, &pass_derived)?;
+            self.derived_protections(&repos, &order, &pass_derived)?;
             self.save_probes();
             lock(&self.unreached)
                 .retain(|name| !pass.contains(name) || self.budget_stopped.contains(name));
@@ -1449,12 +1483,13 @@ impl<'a> Planner<'a> {
     fn derived_protections(
         &mut self,
         repos: &BTreeMap<String, RepositoryView>,
+        order: &[String],
         derived: &BTreeMap<String, CiState>,
     ) -> Result<()> {
         let declared = &self.declaration.repositories;
         // The repository before this one: finished, so no longer unreached unless a budget stopped it.
         let mut previous: Option<&String> = None;
-        for (name, state) in derived {
+        for (name, state) in order.iter().filter_map(|n| derived.get_key_value(n)) {
             if let Some(done) = previous.replace(name) {
                 if !self.budget_stopped.contains(done) {
                     lock(&self.unreached).remove(done);

@@ -168,7 +168,11 @@ struct Cli {
     /// runners: remove the rows instead of only printing them
     #[arg(long)]
     remove: bool,
-    /// runners: how long a row must have been seen offline, longer than any job may run
+    /// runners: a runner name whose rows may be removed, `*` for any run of characters (repeatable; needed with
+    /// --remove, other rows are only named as kept)
+    #[arg(long, value_name = "PATTERN")]
+    name: Vec<String>,
+    /// runners: how long a row must have been seen offline; a removal needs at least the longest a job may run
     #[arg(long, default_value_t = 24, value_name = "HOURS")]
     offline_hours: u32,
     /// shadow: the record file to append one sample to
@@ -280,6 +284,10 @@ fn main() -> ExitCode {
     }
     if cli.remove && cli.mode != Mode::Runners {
         eprintln!("cidp: --remove belongs to runners");
+        return ExitCode::from(2);
+    }
+    if !cli.name.is_empty() && cli.mode != Mode::Runners {
+        eprintln!("cidp: --name belongs to runners");
         return ExitCode::from(2);
     }
     // The sweep of runner rows reads the forge alone: no declaration says which runners there are.
@@ -635,6 +643,19 @@ fn runners_mode(cli: &Cli) -> ExitCode {
         eprintln!("cidp: runners needs --state-dir: it remembers since when a row is offline");
         return ExitCode::from(2);
     };
+    if cli.remove && cli.name.is_empty() {
+        eprintln!(
+            "cidp: runners --remove needs --name: only rows of the named runners are removed"
+        );
+        return ExitCode::from(2);
+    }
+    if cli.remove && cli.offline_hours < runners::LEAST_OFFLINE_HOURS {
+        eprintln!(
+            "cidp: runners --remove needs --offline-hours of at least {}, the longest a job may run",
+            runners::LEAST_OFFLINE_HOURS
+        );
+        return ExitCode::from(2);
+    }
     let (gate, forge, token) = match client(cli) {
         Ok(c) => c,
         Err(e) => return fail(e),
@@ -657,6 +678,14 @@ fn runners_mode(cli: &Cli) -> ExitCode {
         offline_for: f64::from(cli.offline_hours) * 3600.0,
         remove: cli.remove,
         pause: runners::PAUSE,
+        names: &cli.name,
+        wait: &|pause| {
+            eprintln!(
+                "cidp: waiting {} minutes before the rows are read again",
+                pause.as_secs() / 60
+            );
+            std::thread::sleep(pause);
+        },
     };
     match sweep.run(&admin, &mut report::Report::stdout()) {
         Ok(()) => ExitCode::SUCCESS,

@@ -1,25 +1,57 @@
 //! The sweep of leftover runner rows: a forge keeps the row of an ephemeral runner that registered and never took a
-//! job, for good. A row is removed when it is ephemeral, offline, and has been seen offline by every sweep for a while:
-//! the forge does not say which runner holds a job, but it fails a job whose runner stops reporting within hours, so a
-//! runner offline that long holds none. Without `--remove` nothing is removed and the rows that would be are printed.
+//! job, for good. A row is removed when it is ephemeral, offline, carries a name the caller gave (`--name`), and has
+//! been seen offline by every sweep for a while. Sightings are moments, and a runner at work can be silent in one, so
+//! a removal first waits longer than the forge lets a job's runner be silent and then reads each row again. Without
+//! `--remove` nothing is removed and the rows that would be are printed.
 
 use crate::obj;
 use crate::plan::{all_pages, Failure};
 use crate::report::Report;
 use cidf::http::{Http, Method, Request, Response};
 use cidf::{Admin, Token};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The file in the state directory: when each offline ephemeral row was first seen offline (seconds since the epoch).
+/// The file in the state directory: the forge it was written for, and when each offline ephemeral row of it was first
+/// seen offline (seconds since the epoch).
 const SEEN: &str = "offline-runners.json";
 /// Rows of one page of the listing (the forge's largest).
 const PAGE: usize = 50;
 /// The pause between removals: at most five writes a second.
 pub(crate) const PAUSE: Duration = Duration::from_millis(200);
+/// The wait between the listing and the first removal: longer than the forge lets a job's runner be silent before it
+/// fails the job (15 minutes), so a runner that was silent for a moment has been heard again when its row is re-read.
+const SETTLE: Duration = Duration::from_secs(20 * 60);
+/// The least `--offline-hours` of a removal: the longest a job may run (the forge's limit per job).
+pub(crate) const LEAST_OFFLINE_HOURS: u32 = 3;
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Seen {
+    forge: String,
+    seen: BTreeMap<i64, f64>,
+}
+
+/// Whether `name` is matched by `pattern`, in which `*` stands for any run of characters.
+fn matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = name.strip_prefix(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    let Some(mut part) = parts.next() else {
+        return rest.is_empty();
+    };
+    for next in parts {
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+        part = next;
+    }
+    rest.ends_with(part)
+}
 
 #[derive(Debug, Deserialize)]
 struct Runner {
@@ -49,6 +81,10 @@ pub(crate) struct Sweep<'a> {
     pub(crate) offline_for: f64,
     pub(crate) remove: bool,
     pub(crate) pause: Duration,
+    /// The patterns a row's name must match one of; none: every name (a dry run only).
+    pub(crate) names: &'a [String],
+    /// How a removal waits before it reads the rows again.
+    pub(crate) wait: &'a dyn Fn(Duration),
 }
 
 impl Sweep<'_> {
@@ -111,11 +147,19 @@ impl Sweep<'_> {
         }
     }
 
+    /// The sightings kept for this forge. A file of another forge (its row ids mean other runners) or of another shape
+    /// is no sighting: the clock starts again.
     fn load_seen(&self) -> Result<BTreeMap<i64, f64>, Failure> {
         let path = self.state_dir.join(SEEN);
         match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| Failure(format!("{} cannot be read: {e}", path.display()))),
+            Ok(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| Failure(format!("{} cannot be read: {e}", path.display())))?;
+                Ok(match serde_json::from_value::<Seen>(value) {
+                    Ok(kept) if kept.forge == self.base => kept.seen,
+                    _ => BTreeMap::new(),
+                })
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(Failure(format!("{}: {e}", path.display()))),
         }
@@ -125,7 +169,11 @@ impl Sweep<'_> {
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(self.state_dir)?;
             let temporary = self.state_dir.join(format!(".{SEEN}.tmp"));
-            std::fs::write(&temporary, serde_json::to_string(seen)?)?;
+            let kept = Seen {
+                forge: self.base.clone(),
+                seen: seen.clone(),
+            };
+            std::fs::write(&temporary, serde_json::to_string(&kept)?)?;
             std::fs::rename(&temporary, self.state_dir.join(SEEN))
         };
         write().map_err(|e| Failure(format!("{SEEN} could not be saved: {e}")))
@@ -146,22 +194,42 @@ impl Sweep<'_> {
         let before = self.load_seen()?;
         let mut seen = BTreeMap::new();
         let mut due = Vec::new();
+        let mut kept = Vec::new();
         for (scope, path) in Self::scopes(admin)? {
             for runner in self.rows(&path)?.into_iter().filter(Runner::leftover) {
                 let first = before.get(&runner.id).copied().unwrap_or(self.now);
-                seen.insert(runner.id, first);
-                if self.now - first >= self.offline_for {
+                // Rows move between pages while runners register: one row can be listed twice.
+                if seen.insert(runner.id, first).is_some() || self.now - first < self.offline_for {
+                    continue;
+                }
+                let named =
+                    self.names.is_empty() || self.names.iter().any(|p| matches(p, &runner.name));
+                if named {
                     due.push((scope.clone(), path.clone(), runner));
+                } else {
+                    kept.push((scope.clone(), runner));
                 }
             }
         }
         // Before any removal: a run that stops half way has lost no sighting.
         self.save_seen(&seen)?;
+        let waiting = seen.len() - due.len() - kept.len();
+        for (scope, runner) in &kept {
+            report.line(
+                &obj! {"runner" => runner.id, "scope" => scope, "name" => runner.name, "action" => "kept"},
+            );
+        }
+        if self.remove && !due.is_empty() {
+            (self.wait)(SETTLE);
+        }
         let mut removed = 0u32;
+        let mut back = false;
         for (scope, path, runner) in &due {
             if self.remove {
                 std::thread::sleep(self.pause);
                 if !self.delete(path, runner.id)? {
+                    // Gone, or heard from again: its offline time starts over.
+                    back |= seen.remove(&runner.id).is_some();
                     continue;
                 }
                 removed += 1;
@@ -175,9 +243,12 @@ impl Sweep<'_> {
                 &obj! {"runner" => runner.id, "scope" => scope, "name" => runner.name, "action" => action},
             );
         }
+        if back {
+            self.save_seen(&seen)?;
+        }
         report.line(&obj! {
-            "offline_ephemeral" => seen.len(), "due" => due.len(),
-            "waiting" => seen.len() - due.len(), "removed" => removed, "remove" => self.remove
+            "offline_ephemeral" => seen.len(), "due" => due.len(), "kept" => kept.len(),
+            "waiting" => waiting, "removed" => removed, "remove" => self.remove
         });
         Ok(())
     }
@@ -265,6 +336,18 @@ mod tests {
     }
 
     fn sweep(fake: &Arc<Runners>, state: &Path, now: f64, remove: bool) -> Vec<Value> {
+        sweep_named(fake, state, now, remove, &[], &|_| {})
+    }
+
+    fn sweep_named(
+        fake: &Arc<Runners>,
+        state: &Path,
+        now: f64,
+        remove: bool,
+        names: &[&str],
+        wait: &dyn Fn(Duration),
+    ) -> Vec<Value> {
+        let names: Vec<String> = names.iter().map(|&n| n.to_owned()).collect();
         let http: Arc<dyn Http> = fake.clone();
         let admin = administer(
             Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
@@ -281,6 +364,8 @@ mod tests {
             offline_for: 100.0,
             remove,
             pause: Duration::ZERO,
+            names: &names,
+            wait,
         }
         .run(&admin, &mut Report::new(out.clone()))
         .unwrap();
@@ -323,5 +408,94 @@ mod tests {
         sweep(&fake, state.path(), 1050.0, false);
         fake.rows.lock().unwrap()[0].1["status"] = json!("offline");
         assert_eq!(named(&sweep(&fake, state.path(), 1100.0, false)), [5, 6]);
+    }
+
+    #[test]
+    fn a_removal_takes_only_the_named_rows() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = runners(None);
+        fake.rows.lock().unwrap()[4].1["name"] = json!("someone-else");
+        sweep(&fake, state.path(), 1000.0, false);
+        let lines = sweep_named(&fake, state.path(), 1100.0, true, &["slot-*"], &|_| {});
+        assert_eq!(*fake.deleted.lock().unwrap(), ["/orgs/team/1", "/user/6"]);
+        assert_eq!(lines[0]["action"], "kept");
+        assert_eq!(lines[0]["runner"], 5);
+        assert_eq!(lines.last().unwrap()["kept"], 1);
+        assert_eq!(lines.last().unwrap()["waiting"], 0);
+    }
+
+    #[test]
+    fn a_runner_heard_again_during_the_wait_is_spared() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = runners(None);
+        sweep(&fake, state.path(), 1000.0, true);
+        let waited = Mutex::new(Vec::new());
+        let lines = sweep_named(&fake, state.path(), 1100.0, true, &[], &|pause| {
+            waited.lock().unwrap().push(pause);
+            fake.rows.lock().unwrap()[0].1["status"] = json!("active");
+        });
+        assert_eq!(named(&lines), [5, 6]);
+        assert!(waited.lock().unwrap()[0] > Duration::from_secs(15 * 60));
+        // Its clock starts over: silent again, it is not due.
+        fake.rows.lock().unwrap()[0].1["status"] = json!("offline");
+        assert!(named(&sweep(&fake, state.path(), 1150.0, true)).is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_and_a_sweep_with_nothing_due_do_not_wait() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = runners(None);
+        let never = |_: Duration| panic!("waited");
+        sweep_named(&fake, state.path(), 1000.0, true, &[], &never);
+        sweep_named(&fake, state.path(), 1100.0, false, &[], &never);
+    }
+
+    #[test]
+    fn sightings_of_another_forge_are_none() {
+        let state = tempfile::tempdir().unwrap();
+        for kept in [
+            "{\"1\": 10.0}",
+            "{\"forge\": \"https://other.invalid\", \"seen\": {\"1\": 10.0}}",
+        ] {
+            std::fs::write(state.path().join(SEEN), kept).unwrap();
+            let fake = runners(None);
+            sweep(&fake, state.path(), 1000.0, true);
+            assert!(fake.deleted.lock().unwrap().is_empty(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_row_listed_twice_is_one_row() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = runners(None);
+        fake.rows
+            .lock()
+            .unwrap()
+            .push(("/user", row(1, "offline", true)));
+        fake.rows
+            .lock()
+            .unwrap()
+            .push(("/user", row(6, "offline", true)));
+        sweep(&fake, state.path(), 1000.0, false);
+        let lines = sweep(&fake, state.path(), 1100.0, false);
+        assert_eq!(named(&lines), [1, 5, 6]);
+        assert_eq!(lines.last().unwrap()["due"], 3);
+        assert_eq!(lines.last().unwrap()["waiting"], 0);
+    }
+
+    #[test]
+    fn a_star_stands_for_any_run_of_characters() {
+        for (pattern, name, want) in [
+            ("srv-*", "srv-3", true),
+            ("srv-*", "xsrv-3", false),
+            ("srv", "srv-3", false),
+            ("srv-3", "srv-3", true),
+            ("*-vm-*", "win-vm-1", true),
+            ("a*a", "a", false),
+            ("*", "anything", true),
+            ("win-*-x", "win-1-y", false),
+        ] {
+            assert_eq!(matches(pattern, name), want, "{pattern} {name}");
+        }
     }
 }

@@ -180,3 +180,37 @@ fn a_run_cut_by_its_time_limit_names_the_repositories_it_did_not_reach() {
     );
     assert!(corrected(&fake, 1) && !corrected(&fake, 2));
 }
+
+/// Runs a TTL apart, a budget of one repository: every repository is looked at some time.
+#[test]
+fn a_budget_that_cuts_every_run_reaches_every_repository() {
+    for concurrent in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        apply(
+            forge_of_ten(None),
+            state.path(),
+            1000.0,
+            None,
+            concurrent,
+            Unreached::default(),
+        )
+        .unwrap();
+        let mut never: std::collections::BTreeSet<String> =
+            (0..10).map(|n| format!("team/r{n}")).collect();
+        for run in 1..40 {
+            let unreached = Unreached::default();
+            apply(
+                forge_of_ten(None),
+                state.path(),
+                1000.0 + f64::from(run) * CI_PROBE_TTL,
+                Some(3),
+                concurrent,
+                unreached.clone(),
+            )
+            .unwrap();
+            let left = lock(&unreached).clone();
+            never.retain(|n| left.contains(n));
+        }
+        assert!(never.is_empty(), "never reached ({concurrent}): {never:?}");
+    }
+}
