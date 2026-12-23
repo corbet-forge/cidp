@@ -4053,6 +4053,44 @@ mod stamp_tests {
         serde_json::from_str(r#"{"schema":1,"source":{"origin":"https://forge.example","token_env":"T"},"repositories":[]}"#).unwrap()
     }
 
+    /// A whole `execute` pass whose deadline has passed: every repository is left over, so nothing is asked of any forge.
+    #[test]
+    fn a_pass_past_its_deadline_counts_what_it_leaves_over() {
+        for (last, open) in [(json!("abc"), false), (Value::Null, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let row = |path: &str, id: u64| {
+                format!(
+                    r#"{{"path":"{path}","source_id":{id},"private":false,"default_branch":"main","content":"native-git","hold":null,"destinations":[]}}"#
+                )
+            };
+            let mut o = options();
+            o.placement = dir.path().join("placement.json");
+            o.state = dir.path().join("state.json");
+            o.stamps = Some(dir.path().to_path_buf());
+            o.deadline = Some(0);
+            fs::write(
+                &o.placement,
+                format!(r#"{{"schema":1,"source":{{"origin":"https://forge.example","token_env":"T"}},"repositories":[{},{}]}}"#, row("o/a", 1), row("o/b", 2)),
+            )
+            .unwrap();
+            // What the last pass over o/a ended in: stamped, or not good.
+            let state = if open { "error" } else { "configured" };
+            fs::write(
+                dir.path().join("stamps-native.json"),
+                json!({"repositories":{"o/a":{"hash":last, "tried":1, "rows":[{"source":"o/a","state":state}]}}}).to_string(),
+            )
+            .unwrap();
+            let (report, incomplete, result) = execute(&o).unwrap();
+            result.unwrap();
+            assert!(
+                report.contains(&json!({"state":"deferred","count":2})),
+                "{report:?}"
+            );
+            assert_eq!(incomplete, open, "{report:?}");
+            assert_eq!(report.last().unwrap()["errors"], u64::from(open));
+        }
+    }
+
     #[test]
     fn a_copy_that_does_not_exist_yet_is_not_stamped() {
         let (row, failed) = failure_row(cghb::relay::REPOSITORY_ABSENT, false, "o/r", "o/r");

@@ -1,6 +1,7 @@
 //! What did not change is not compared again. Per repository a stamp is kept: a hash of its placement row, of what the forge's
 //! repository listing says about it (`updated_at` and the settings), and of the run itself (the program file, the placement's
-//! policies, the gate's catalogue), written only after a wholly good pass. A repository whose stamp still fits gets the rows of
+//! policies, the organisations the gate expects `flagged`), written only after a wholly good pass. For the settings pass the
+//! row also says whether the gate's catalogue lists the repository. A repository whose stamp still fits gets the rows of
 //! that pass again, marked `unchanged`, without a request. A change made by hand at a provider does not move the hash: each run
 //! also compares the longest-uncompared [`ROLLING_RUNS`]th of the repositories, so every one is compared again within that many
 //! runs. The book is saved after every repository, so a run that is cut off goes on where it stopped.
@@ -86,7 +87,7 @@ fn program() -> String {
 
 impl Stamps {
     /// The book `<dir>/stamps-<name>.json`; without a directory nothing is stamped and everything is compared. `inputs` are
-    /// whatever else decides what a pass does (policies, catalogue, selection).
+    /// whatever else decides what a pass does (policies, flagged organisations, selection).
     pub fn open(dir: Option<&Path>, name: &str, inputs: &[&str]) -> Self {
         let file = dir.map(|d| d.join(format!("stamps-{name}.json")));
         let read = file
