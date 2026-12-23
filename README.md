@@ -47,8 +47,8 @@ cidp validate                      # in a checkout holding configs/forge/forge-s
 cidp forbidden-list
 cidp moved-list
 cidp signed-push-list
-cidp plan --secrets DIR [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...]
-cidp apply --secrets DIR [--secret-dir DIR] [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO...] [--rotate-hook-secrets]
+cidp plan --secrets DIR [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO... [--skip-unknown]]
+cidp apply --secrets DIR [--secret-dir DIR] [--state-dir DIR] [--digests FILE] [--full] [--only OWNER/REPO... [--skip-unknown]] [--rotate-hook-secrets]
 cidp check --settings FILE --token-dir DIR --ssh-dir DIR
 cidp shadow --record /state/shadow.json --revision <rev> --digests /state/shadow-digests.json --cidp-arg=--token-dir --cidp-arg=/tokens ... -- python3 -I scripts/forge-state.py plan --token-dir /tokens ...
 cidp shadow --status /state/shadow.json
@@ -77,7 +77,11 @@ stop the others; the run fails at its end.
 
 `--only OWNER/REPO...` restricts `plan` and `apply` to the named repositories. A name neither the declaration nor the
 placement knows is named on standard error and left out, and the run exits 2; with no known name the call is refused
-(exit 2) before the forge is asked anything.
+(exit 2) before the forge is asked anything. With `--skip-unknown`, for a caller that names whatever a push came from,
+such a name is still named on standard error but does not fail the call: the exit is that of the known names, and with
+no known name the run ends 0 without asking the forge. A repository passed over this way is still seen by a run without
+`--only`, which lists every repository of the forge: an undeclared public one is visibility drift, one with code and no
+`.ci/ccid.toml` is `ci-missing`, and an undeclared private one is the declared default, which no run reports as missing.
 
 With `--digests FILE`, a successful run records every clean repository's digest (written atomically, only on
 success), and the next run reads only the repositories it selects -- new, changed (its listing view, its declaration

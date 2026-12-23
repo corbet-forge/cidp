@@ -102,6 +102,29 @@ fn an_unknown_only_name_is_skipped_and_without_a_known_one_refused() {
     }
 }
 
+/// With `--skip-unknown` (the event Job) unknown names are one line and no failure: with no known name the call ends
+/// 0 before the token is read, with one it goes on as a run of that one. The flag belongs to `--only`.
+#[test]
+fn skip_unknown_passes_over_unknown_names_without_failing() {
+    for mode in ["plan", "apply"] {
+        let (code, stderr) = run(&[mode, "--only", "team/gone", "other/x", "--skip-unknown"]);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stderr,
+            "cidp: --only: skipped, in neither the declaration nor the placement: team/gone, other/x\n"
+        );
+        // with a known one the run goes on to the token, which is missing: it fails as a run
+        let (code, stderr) = run(&[mode, "--skip-unknown", "--only", "team/gone", "team/tool"]);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stderr.contains("skipped, in neither"), "{stderr}");
+        let (code, stderr) = run(&[mode, "--only", "nope", "--skip-unknown"]);
+        assert_eq!(code, 2, "{stderr}");
+        let (code, stderr) = run(&[mode, "--skip-unknown"]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("--only"), "{stderr}");
+    }
+}
+
 /// A run that fails (here: no token) exits 1, never 2 (not ported) or 3 (drift).
 #[test]
 fn a_failed_run_exits_1() {

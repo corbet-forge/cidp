@@ -159,6 +159,10 @@ struct Cli {
     /// plan, apply: only these repositories (owner/repo), nothing else
     #[arg(long, num_args = 1.., value_name = "OWNER/REPO")]
     only: Vec<String>,
+    /// plan, apply, with --only: names neither the declaration nor the placement knows do not fail the call; with no
+    /// known name it ends 0 without asking the forge (the event Job)
+    #[arg(long, requires = "only")]
+    skip_unknown: bool,
     /// plan, apply: the digests state file; repositories whose digest is
     /// unchanged and unexpired are not read again (without it: a full walk)
     #[arg(long, value_name = "FILE")]
@@ -340,15 +344,19 @@ fn main() -> ExitCode {
     }
     // `--only` names are looked up before the first request to the forge. A name neither the declaration nor the
     // placement knows (a repository that has just left them) is named and left out; the known ones are reconciled and the
-    // command exits 2. With no known name it is refused.
+    // command exits 2. With no known name it is refused. With `--skip-unknown` neither counts against the call: the
+    // exit is that of the known ones, and with none of them there is nothing to do.
     let (known, unknown) = known_names(&cli.only, &declaration, &placement);
     if !unknown.is_empty() && matches!(cli.mode, Mode::Plan | Mode::Apply) {
         let names = unknown.join(", ");
-        if known.is_empty() {
+        if known.is_empty() && !cli.skip_unknown {
             eprintln!("cidp: --only: in neither the declaration nor the placement: {names}");
             return ExitCode::from(2);
         }
         eprintln!("cidp: --only: skipped, in neither the declaration nor the placement: {names}");
+        if known.is_empty() {
+            return ExitCode::SUCCESS;
+        }
         cli.only = known;
     }
     match cli.mode {
@@ -375,14 +383,14 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Mode::Apply if !unknown.is_empty() => skipped_names(apply_mode(
+        Mode::Apply if !unknown.is_empty() && !cli.skip_unknown => skipped_names(apply_mode(
             &cli,
             &declaration,
             &placement,
             &declaration_text,
             &placement_text,
         )),
-        Mode::Plan if !unknown.is_empty() => skipped_names(plan_mode(
+        Mode::Plan if !unknown.is_empty() && !cli.skip_unknown => skipped_names(plan_mode(
             &cli,
             &declaration,
             &placement,
