@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "cbkt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3adf08e119c2fab40aa900cf98d09cdae7ff1181"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -266,6 +266,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cevt"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-infra/chqe.git?rev=0a780eced278a4ddbe36b9576d6fb90b0a761662#0a780eced278a4ddbe36b9576d6fb90b0a761662"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -280,7 +289,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfgj"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3adf08e119c2fab40aa900cf98d09cdae7ff1181"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -292,7 +301,7 @@ dependencies = [
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3adf08e119c2fab40aa900cf98d09cdae7ff1181"
 dependencies = [
  "cfrgl",
  "cidf",
@@ -306,8 +315,9 @@ dependencies = [
 [[package]]
 name = "cfrgg"
 version = "0.5.6"
-source = "git+https://git.corbet.ch/corbet-forge/cidg?branch=main#fc96dbb398e355eb206b43e8f929a575bbe15941"
+source = "git+https://git.corbet.ch/corbet-forge/cidg?branch=main#d7c3ba84bf98ea1d5df84ac08313536918346510"
 dependencies = [
+ "cevt",
  "cfrgf",
  "cfrgl",
  "cidf",
@@ -365,7 +375,7 @@ dependencies = [
 [[package]]
 name = "cfrgu"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#cc89cb566554021c687eb809b041eb587a5e9f20"
+source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#54dd07b7ad07a9a38027c3be71407bea93987f41"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -376,7 +386,7 @@ dependencies = [
 [[package]]
 name = "cghb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3adf08e119c2fab40aa900cf98d09cdae7ff1181"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -390,7 +400,7 @@ dependencies = [
 [[package]]
 name = "cglb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3adf08e119c2fab40aa900cf98d09cdae7ff1181"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -425,7 +435,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3adf08e119c2fab40aa900cf98d09cdae7ff1181"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -439,7 +449,7 @@ dependencies = [
 [[package]]
 name = "cidk"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidk?branch=main#6f5d3a94f4646785803980ad18445bebfff8b8f8"
+source = "git+https://git.corbet.ch/corbet-forge/cidk?branch=main#03590d88457364132ab01b11d3381edf7600ecf6"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -595,7 +605,7 @@ dependencies = [
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#32ba02923c686180d74edba52531fe5b05af2b81"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#852d91ac42bf4ecf7d92407cca23bdee587cdb65"
 dependencies = [
  "serde",
  "serde_json",
@@ -2095,15 +2105,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
