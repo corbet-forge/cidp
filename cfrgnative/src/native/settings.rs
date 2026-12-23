@@ -341,7 +341,13 @@ pub fn run(options: &Options) -> Result<()> {
                 .repositories
                 .iter()
                 .find(|r| r.source_id == primary.id);
-            Ok((primary.path.clone(), serde_json::to_string(&row)?))
+            let github = row.and_then(|r| {
+                r.destinations
+                    .iter()
+                    .find(|d| d.provider == Provider::Github)
+            });
+            let listed = github_copy_owned(&primary.path, github, &gate_repos);
+            Ok((primary.path.clone(), serde_json::to_string(&(row, listed))?))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut open = None;
@@ -355,6 +361,8 @@ pub fn run(options: &Options) -> Result<()> {
                 .is_some_and(|at| super::now().is_ok_and(|n| n >= at));
         if !turn.compare || late {
             deferred += u64::from(late);
+            // What failed last time and is left over is still not done.
+            incomplete |= late && book.unsettled(&turn.key);
             rows.extend(book.rows(&turn.key));
             continue;
         }
@@ -792,6 +800,7 @@ pub fn run(options: &Options) -> Result<()> {
         incomplete = true;
     }
     let mut digest = digest(&rows);
+    digest["deferred"] = json!(deferred);
     digest["pending"] = json!(pending);
     digest["oldest_pending_hours"] = json!(oldest / 3600);
     digest["requests"] = json!(gates.values().map(pace::Gate::used).sum::<u64>());
@@ -808,6 +817,7 @@ pub fn run(options: &Options) -> Result<()> {
         "declared": digest["declared"],
         "empty": digest["empty"],
         "waiting_for_gate": digest["waiting_for_gate"],
+        "deferred": deferred,
         "stopped_by_service": digest["stopped_by_service"],
         "pending_corrections": pending,
         "oldest_pending_hours_max": oldest / 3600,

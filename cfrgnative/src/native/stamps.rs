@@ -89,12 +89,20 @@ impl Stamps {
     /// whatever else decides what a pass does (policies, catalogue, selection).
     pub fn open(dir: Option<&Path>, name: &str, inputs: &[&str]) -> Self {
         let file = dir.map(|d| d.join(format!("stamps-{name}.json")));
-        let book = file
+        let read = file
             .as_ref()
             .and_then(|f| std::fs::read(f).ok())
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({}));
+            .unwrap_or(Value::Null);
+        // Only entries of the right shape are taken over: anything else compares again.
+        let mut book = json!({"repositories":{}, "probes":{}});
+        for part in ["repositories", "probes"] {
+            for (key, entry) in read[part].as_object().into_iter().flatten() {
+                if entry.is_object() {
+                    book[part][key] = entry.clone();
+                }
+            }
+        }
         let salt = match file {
             Some(_) => {
                 let program = program();
@@ -156,6 +164,13 @@ impl Stamps {
         turns
     }
 
+    /// Whether the last pass over `key` was not good: it failed, left something open or never ended.
+    pub fn unsettled(&self, key: &str) -> bool {
+        self.book["repositories"]
+            .get(key)
+            .is_some_and(|entry| entry["hash"].is_null())
+    }
+
     /// The rows of the last pass over `key`, marked `unchanged`.
     pub fn rows(&self, key: &str) -> Vec<Value> {
         let mut rows = self.book["repositories"][key]["rows"]
@@ -211,7 +226,7 @@ impl Stamps {
         self.book["repositories"][&open.key] = json!({
             "hash": open.hash.filter(|_| clean),
             "tried": now,
-            "rows": if clean { rows.to_vec() } else { Vec::new() },
+            "rows": rows,
         });
         self.save();
     }
@@ -454,6 +469,36 @@ mod tests {
         let rows: Vec<(String, String)> =
             (0..7).map(|i| (format!("o/r{i}"), "row".into())).collect();
         assert!(book.turns(&rows).iter().all(|t| t.compare));
+    }
+
+    #[test]
+    fn a_repository_left_over_keeps_the_rows_of_its_last_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut io = forge(5);
+        run(dir.path(), &mut io, 1, usize::MAX, "o/r2");
+        let book = Stamps::open(Some(dir.path()), "test", &["policy"]);
+        assert!(book.unsettled("o/r2") && !book.unsettled("o/r1") && !book.unsettled("o/new"));
+        assert_eq!(book.rows("o/r2")[0]["state"], "error");
+    }
+
+    #[test]
+    fn a_damaged_book_compares_everything() {
+        for text in [
+            "",
+            "{",
+            "[]",
+            "null",
+            r#"{"repositories":{"o/r0":7}}"#,
+            r#"{"repositories":[]}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("stamps-test.json"), text).unwrap();
+            assert_eq!(
+                run(dir.path(), &mut forge(3), 1, usize::MAX, "").0.len(),
+                3,
+                "{text}"
+            );
+        }
     }
 
     #[test]

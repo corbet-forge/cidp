@@ -367,6 +367,8 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                     .is_some_and(|at| now().is_ok_and(|n| n >= at));
             if !turn.compare || late {
                 deferred += u64::from(late);
+                // What failed last time and is left over is still not done.
+                incomplete |= late && book.unsettled(&turn.key);
                 report.extend(book.rows(&turn.key));
                 continue;
             }
@@ -1109,24 +1111,40 @@ fn now() -> Result<u64> {
     cfrgf::http::now()
 }
 
-/// Whether a report row of the native pass lets its repository be stamped (a failure also leaves the run incomplete).
+/// Whether a report row of the native pass lets its repository be stamped: a standing state that only a change of the
+/// repository, its declaration or the run can move. A copy not created yet (`pending`), anything planned or blocked and a
+/// one-off event are looked at again the next run.
 fn good_row(row: &Value) -> bool {
-    !matches!(row["state"].as_str(), Some("error" | "delete-held")) && row["failing"] != true
+    matches!(
+        row["state"].as_str(),
+        Some(
+            "configured"
+                | "held"
+                | "held-untouched"
+                | "absent"
+                | "exception"
+                | "lock-exception"
+                | "unmirrored"
+                | "foreign"
+                | "interval-drift"
+                | "skipped"
+                | "primary-elsewhere"
+        )
+    ) && row["failing"] != true
+        && row.get("old_key").is_none()
 }
 
-/// What besides a repository decides what a pass does with it: the placement's policies, the gate's catalogue and the
-/// selection.
+/// What besides a repository decides what a pass does with every one of them: the placement's policies, the organisations
+/// the gate expects `flagged` and the selection. What the gate's catalogue says of ONE repository belongs to that
+/// repository's row.
 fn stamp_inputs(options: &Options, placement: &Placement) -> Result<Vec<String>> {
     let mut policies = serde_json::to_value(placement)?;
     policies["repositories"] = json!([]);
-    let catalog = options
-        .github_gate_catalog
-        .as_ref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .unwrap_or_default();
+    let mut flagged = flagged_orgs(options.github_gate_catalog.as_deref());
+    flagged.sort();
     Ok(vec![
         policies.to_string(),
-        catalog,
+        flagged.join(","),
         options.provider.clone().unwrap_or_default(),
         options.existing_only.to_string(),
     ])
@@ -1276,13 +1294,18 @@ fn summary(report: &[Value]) -> Value {
         .filter(|r| r["state"] == "error" || r["failing"] == true)
         .count();
     let old_keys = report.iter().filter(|r| r.get("old_key").is_some()).count();
+    let deferred: u64 = report
+        .iter()
+        .filter(|r| r["state"] == "deferred")
+        .filter_map(|r| r["count"].as_u64())
+        .sum();
     eprintln!(
         "cfrg native: {errors} errors, {} declared exceptions ({} stale)",
         exceptions.len(),
         stale.len()
     );
     cfrgl::emit_digest(
-        &json!({"errors":errors, "declared":exceptions.len(), "old_keys_left":old_keys}),
+        &json!({"errors":errors, "declared":exceptions.len(), "old_keys_left":old_keys, "deferred":deferred}),
     );
     json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale, "old_keys_left":old_keys})
 }
@@ -3944,5 +3967,107 @@ mod flagged_tests {
         let (row, failed) = failure_row("Not Found (404)", false, "a/b", "corbet-libre/b");
         assert_eq!(row["state"], "error");
         assert!(failed);
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    fn opts(dir: &std::path::Path) -> Options {
+        let mut o = options();
+        o.github_gate_catalog = Some(dir.join("gate-config.json"));
+        o
+    }
+    fn options() -> Options {
+        Options {
+            placement: PathBuf::new(),
+            state: PathBuf::new(),
+            repository: None,
+            provider: None,
+            existing_only: false,
+            operation: Operation::Reconcile,
+            apply: true,
+            stamps: None,
+            deadline: None,
+            skip_copy: false,
+            max_writes: None,
+            min_interval_secs: None,
+            max_requests: None,
+            lag_dir: None,
+            github_kill_switch: None,
+            github_paused_dir: None,
+            github_gate_catalog: None,
+            identities: None,
+            copies_from: None,
+            operator: None,
+            wiki_key: None,
+            wiki_known_hosts: None,
+            wiki_key_id: None,
+            credentials_dir: None,
+            wiki_max_pushes: 20,
+            wiki_push_gap_secs: 2,
+        }
+    }
+    fn placement() -> Placement {
+        serde_json::from_str(r#"{"schema":1,"source":{"origin":"https://forge.example","token_env":"T"},"repositories":[]}"#).unwrap()
+    }
+
+    #[test]
+    fn a_copy_that_does_not_exist_yet_is_not_stamped() {
+        let (row, failed) = failure_row(cghb::relay::REPOSITORY_ABSENT, false, "o/r", "o/r");
+        assert_eq!(row["state"], "pending");
+        assert!(
+            failed || !good_row(&row),
+            "pending leaves the run complete AND is good: it is stamped"
+        );
+    }
+
+    #[test]
+    fn an_organisation_no_longer_flagged_moves_the_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gate-config.json"), r#"{"repos":{}}"#).unwrap();
+        let o = opts(dir.path());
+        fs::write(
+            dir.path().join("orgs.json"),
+            r#"{"orgs":{"a":{"expected":"flagged"}}}"#,
+        )
+        .unwrap();
+        assert!(is_flagged_org(o.github_gate_catalog.as_deref(), "a/b"));
+        let before = stamp_inputs(&o, &placement()).unwrap();
+        fs::write(
+            dir.path().join("orgs.json"),
+            r#"{"orgs":{"a":{"expected":"normal"}}}"#,
+        )
+        .unwrap();
+        assert!(!is_flagged_org(o.github_gate_catalog.as_deref(), "a/b"));
+        assert_ne!(
+            before,
+            stamp_inputs(&o, &placement()).unwrap(),
+            "orgs.json is not in the stamp"
+        );
+    }
+
+    #[test]
+    fn a_catalogue_entry_of_another_repository_leaves_the_stamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = opts(dir.path());
+        fs::write(dir.path().join("orgs.json"), r#"{"orgs":{}}"#).unwrap();
+        fs::write(
+            dir.path().join("gate-config.json"),
+            r#"{"repos":{"a/one":{}}}"#,
+        )
+        .unwrap();
+        let before = stamp_inputs(&o, &placement()).unwrap();
+        fs::write(
+            dir.path().join("gate-config.json"),
+            r#"{"repos":{"a/one":{},"a/two":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            before,
+            stamp_inputs(&o, &placement()).unwrap(),
+            "one new catalogue entry compares every repository again"
+        );
     }
 }
