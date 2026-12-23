@@ -278,7 +278,24 @@ pub fn run(options: &Options) -> Result<()> {
         );
     }
     let mut io = creds.open(&options.state, write)?;
-    super::derive::apply(&creds, &mut placement, &mut io, None)?;
+    let mut book = super::stamps::Stamps::open(
+        options
+            .stamps
+            .as_deref()
+            .filter(|_| write && options.repository.is_none()),
+        &format!("settings-{}", options.provider.as_deref().unwrap_or("all")),
+        &super::stamp_inputs(options, &placement)?
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    let source = placement.source.clone();
+    super::derive::apply(
+        &creds,
+        &mut placement,
+        &mut book.tap(&mut io, &source),
+        None,
+    )?;
     placement.validate()?;
     let mut rows = Vec::new();
     let mut counts: BTreeMap<(String, String), Count> = BTreeMap::new();
@@ -300,21 +317,48 @@ pub fn run(options: &Options) -> Result<()> {
     };
     let mut lag = pace::Lag::load(&lag_file);
     let started = pace::Clock::now(&clock);
-    let mut primaries = cfgj::native::list_primaries(&mut io, &placement.source)?;
+    let mut primaries =
+        cfgj::native::list_primaries(&mut book.tap(&mut io, &source), &placement.source)?;
     // The oldest pending correction first, so that nothing starves behind newer ones (stable: the rest keeps the id order).
     primaries.sort_by_key(|p| lag.first_seen_of(&p.path).unwrap_or(u64::MAX));
     let mut stopped: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut written = 0usize;
     let budget = options.max_writes.unwrap_or(usize::MAX);
 
-    for primary in &primaries {
-        if options
-            .repository
-            .as_ref()
-            .is_some_and(|only| !only.eq_ignore_ascii_case(&primary.path))
-        {
+    let wanted: Vec<_> = primaries
+        .iter()
+        .filter(|primary| {
+            options
+                .repository
+                .as_ref()
+                .is_none_or(|only| only.eq_ignore_ascii_case(&primary.path))
+        })
+        .collect();
+    let declarations = wanted
+        .iter()
+        .map(|primary| {
+            let row = placement
+                .repositories
+                .iter()
+                .find(|r| r.source_id == primary.id);
+            Ok((primary.path.clone(), serde_json::to_string(&row)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut open = None;
+    let mut deferred = 0;
+    for turn in book.turns(&declarations) {
+        book.close(open.take(), &rows, &mut incomplete, good_row, super::now()?);
+        let primary = wanted[turn.index];
+        let late = turn.compare
+            && options
+                .deadline
+                .is_some_and(|at| super::now().is_ok_and(|n| n >= at));
+        if !turn.compare || late {
+            deferred += u64::from(late);
+            rows.extend(book.rows(&turn.key));
             continue;
         }
+        open = Some(book.start(&turn, &rows, &mut incomplete, super::now()?));
         if primary.contributed
             || contributed
                 .classify(&placement.source.origin, &primary.path)
@@ -690,6 +734,11 @@ pub fn run(options: &Options) -> Result<()> {
         }
     }
 
+    book.close(open.take(), &rows, &mut incomplete, good_row, super::now()?);
+    if deferred > 0 {
+        eprintln!("cfrg settings: {deferred} repositories left for the next run (deadline)");
+    }
+
     let mut summary = serde_json::Map::new();
     let mut totals: BTreeMap<String, Count> = BTreeMap::new();
     for ((provider, org), count) in &counts {
@@ -762,6 +811,21 @@ pub fn run(options: &Options) -> Result<()> {
         return Err("Some copies were not brought in line; see the report".into());
     }
     Ok(())
+}
+
+/// Whether a copy row lets its repository be stamped: only a copy with nothing left to write or to find out.
+fn good_row(row: &Value) -> bool {
+    matches!(
+        row["state"].as_str(),
+        Some(
+            "converged"
+                | "held-by-declaration"
+                | "empty"
+                | "excluded"
+                | "contributed-project"
+                | "skipped"
+        )
+    )
 }
 
 fn row(
@@ -872,6 +936,9 @@ mod tests {
             existing_only: false,
             operation: super::super::Operation::Settings,
             apply: true,
+            stamps: None,
+            deadline: None,
+            skip_copy: false,
             max_writes: None,
             min_interval_secs: None,
             max_requests: None,

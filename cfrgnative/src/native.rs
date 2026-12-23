@@ -5,6 +5,7 @@ mod members;
 mod pace;
 mod protection;
 mod settings;
+mod stamps;
 mod wiki;
 
 use cfrgf::{
@@ -45,6 +46,17 @@ pub struct Options {
     /// Existing projects still reconcile; missing repositories are only reported.
     #[arg(long)]
     existing_only: bool,
+    /// `reconcile --apply` and `settings --apply`: a directory that outlives the run, for the stamps. A repository whose
+    /// placement row, forge listing and program are those of its last wholly good pass is not compared again; a seventh of the
+    /// repositories, the longest uncompared, is compared anyway, so each one is within seven runs.
+    #[arg(long, env = "CFRG_STAMPS_DIR")]
+    stamps: Option<PathBuf>,
+    /// With `--stamps`: start no further comparison after this time (seconds since the epoch); the rest comes first next run.
+    #[arg(long, requires = "stamps")]
+    deadline: Option<u64>,
+    /// `reconcile`: leave the git copy of every repository to a `--provider copy` run of its own.
+    #[arg(long)]
+    skip_copy: bool,
     #[arg(long, value_enum, default_value = "plan")]
     operation: Operation,
     #[arg(long)]
@@ -194,6 +206,9 @@ pub fn verify(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
         existing_only: false,
         operation: Operation::Status,
         apply: false,
+        stamps: None,
+        deadline: None,
+        skip_copy: false,
         max_writes: None,
         min_interval_secs: None,
         max_requests: None,
@@ -227,6 +242,9 @@ pub fn rename(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
         existing_only: true,
         operation: Operation::Rename,
         apply: true,
+        stamps: None,
+        deadline: None,
+        skip_copy: false,
         max_writes: None,
         min_interval_secs: None,
         max_requests: None,
@@ -273,12 +291,26 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
         other => other.map(String::from),
     };
     let mut report = Vec::new();
+    // Stamps only for the whole daily pass: an operation on one repository is asked for, and a plan changes nothing.
+    let stamping = options.operation == Operation::Reconcile
+        && options.apply
+        && options.repository.is_none()
+        && !copy_only;
+    let mut book = stamps::Stamps::open(
+        options.stamps.as_deref().filter(|_| stamping),
+        "native",
+        &stamp_inputs(options, &placement)?
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
     // The derived default copies of every listed repository that is not declared (placement `derive`).
     if !copy_only {
+        let source = placement.source.clone();
         report.extend(derive::apply(
             &creds,
             &mut placement,
-            &mut io,
+            &mut book.tap(&mut io, &source),
             selected.as_deref(),
         )?);
         placement.validate()?;
@@ -314,10 +346,31 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                 &mut report,
             );
         }
-        for declared in placement.repositories.iter().filter(|_| !copy_only) {
-            if selected.as_ref().is_some_and(|path| *path != declared.path) {
+        let wanted: Vec<&Repository> = placement
+            .repositories
+            .iter()
+            .filter(|_| !copy_only)
+            .filter(|r| selected.as_ref().is_none_or(|path| *path == r.path))
+            .collect();
+        let rows = wanted
+            .iter()
+            .map(|r| Ok((r.path.clone(), serde_json::to_string(r)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut open = None;
+        let mut deferred = 0;
+        for turn in book.turns(&rows) {
+            book.close(open.take(), &report, &mut incomplete, good_row, now()?);
+            let declared = wanted[turn.index];
+            let late = turn.compare
+                && options
+                    .deadline
+                    .is_some_and(|at| now().is_ok_and(|n| n >= at));
+            if !turn.compare || late {
+                deferred += u64::from(late);
+                report.extend(book.rows(&turn.key));
                 continue;
             }
+            open = Some(book.start(&turn, &report, &mut incomplete, now()?));
             if placement.primary_of(&declared.path) != placement.source.origin.trim_end_matches('/')
             {
                 // The placement moved this repository's primary elsewhere: Forgejo
@@ -992,6 +1045,10 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                 }
             }
         }
+        book.close(open.take(), &report, &mut incomplete, good_row, now()?);
+        if deferred > 0 {
+            report.push(json!({"state":"deferred", "count":deferred}));
+        }
         if options.operation == Operation::Adopt {
             for (forge, (owned, foreign)) in &tally {
                 report.push(
@@ -1006,7 +1063,7 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
         Ok(())
     })();
     let result = result.and_then(|()| {
-        let wanted = options.provider.is_none() || copy_only;
+        let wanted = !options.skip_copy && (options.provider.is_none() || copy_only);
         let Some(copy) = placement.copy.as_ref().filter(|_| wanted) else {
             return Ok(());
         };
@@ -1046,6 +1103,33 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
         report.push(summary(&report));
     }
     Ok((report, incomplete, result))
+}
+
+fn now() -> Result<u64> {
+    cfrgf::http::now()
+}
+
+/// Whether a report row of the native pass lets its repository be stamped (a failure also leaves the run incomplete).
+fn good_row(row: &Value) -> bool {
+    !matches!(row["state"].as_str(), Some("error" | "delete-held")) && row["failing"] != true
+}
+
+/// What besides a repository decides what a pass does with it: the placement's policies, the gate's catalogue and the
+/// selection.
+fn stamp_inputs(options: &Options, placement: &Placement) -> Result<Vec<String>> {
+    let mut policies = serde_json::to_value(placement)?;
+    policies["repositories"] = json!([]);
+    let catalog = options
+        .github_gate_catalog
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    Ok(vec![
+        policies.to_string(),
+        catalog,
+        options.provider.clone().unwrap_or_default(),
+        options.existing_only.to_string(),
+    ])
 }
 
 fn provider_selected(options: &Options, provider: Provider) -> bool {
@@ -2214,6 +2298,9 @@ mod tests {
             existing_only: true,
             operation: Operation::Reconcile,
             apply: true,
+            stamps: None,
+            deadline: None,
+            skip_copy: false,
             max_writes: None,
             min_interval_secs: None,
             max_requests: None,
