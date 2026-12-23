@@ -229,3 +229,35 @@ fn the_probe_budget_reaches_every_repository_and_says_what_it_left() {
         );
     }
 }
+
+/// Early names pushed between the runs must not take the budget again and again: a repository never probed goes first.
+#[test]
+fn pushes_to_early_names_do_not_starve_the_late_ones() {
+    for concurrent in [false, true] {
+        let fake = forge_of_four();
+        let state = tempfile::tempdir().unwrap();
+        for turn in 0..4 {
+            for (id, name) in ["team/a", "team/b"].iter().enumerate() {
+                let at = format!("t{turn}-pushed");
+                repo(
+                    &fake,
+                    name,
+                    true,
+                    json!({"has_actions": turn > 0, "default_branch": "main", "id": id + 1, "updated_at": at}),
+                );
+            }
+            let mut options = Options::new(&[], Some(state.path().to_owned()));
+            options.budget = 4;
+            let now = 1000.0 + f64::from(turn) * 10.0;
+            options.now = Box::new(move || now);
+            run(fake.clone(), concurrent, true, options).0.unwrap();
+        }
+        for name in ["/repos/team/c", "/repos/team/d"] {
+            assert!(
+                switched(&fake).iter().any(|p| p == name),
+                "concurrent {concurrent}: {name} was never reached: {:?}",
+                switched(&fake)
+            );
+        }
+    }
+}

@@ -1050,7 +1050,7 @@ impl<'a> Planner<'a> {
             let repo = &repos[name];
             let id = repo.id.map_or_else(|| name.clone(), |id| id.to_string());
             match self.probes.get(&id) {
-                Some(Probed::Ci(seen)) if seen.at == repo.updated_at => (1u8, seen.time),
+                Some(Probed::Ci(seen)) => (u8::from(seen.at == repo.updated_at), seen.time),
                 _ => (0u8, 0.0),
             }
         };
@@ -1229,14 +1229,14 @@ impl<'a> Planner<'a> {
             .cloned()
             .collect();
         let mut derived: BTreeMap<String, CiState> = BTreeMap::new();
-        for (changed_pass, pass) in [(true, first), (false, rest)] {
+        for pass in [first, rest] {
             if pass.is_empty() {
                 continue;
             }
             // The budgets are spent in this order.
             let mut order: Vec<String> = pass.iter().cloned().collect();
             order.sort();
-            if !changed_pass && self.only.is_none() {
+            if self.only.is_none() {
                 self.oldest_probe_first(&mut order, &repos);
             }
             // The concurrent observation (when on) runs before the serial reconcile of the pass, so that the
