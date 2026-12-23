@@ -818,6 +818,11 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                                     json!({"event": "bitbucket-project", "destination": bb.path, "project": bb.namespace, "action": action})
                                 );
                             }
+                            if let Some(value) =
+                                found.as_ref().filter(|v| waits_for_approval(repo, v))
+                            {
+                                report.push(json!({"source":repo.path, "destination":dest.path, "state":"waits-for-publishing-approval", "project":value["project"]["key"]}));
+                            }
                             match found {
                                 Some(value) => Some(value),
                                 None => cbkt::native::ensure_destination_repo(
@@ -1303,10 +1308,25 @@ fn summary(report: &[Value]) -> Value {
         exceptions.len(),
         stale.len()
     );
+    let waiting: Vec<&str> = report
+        .iter()
+        .filter(|r| r["state"] == "waits-for-publishing-approval")
+        .filter_map(|r| r["destination"].as_str())
+        .collect();
+    if !waiting.is_empty() {
+        eprintln!(
+            "cfrg native: {} private copies wait for the publishing approval",
+            waiting.len()
+        );
+    }
     cfrgl::emit_digest(
         &json!({"errors":errors, "declared":exceptions.len(), "old_keys_left":old_keys, "deferred":deferred}),
     );
-    json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale, "old_keys_left":old_keys})
+    let mut out = json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale, "old_keys_left":old_keys});
+    if !waiting.is_empty() {
+        out["waits_for_publishing_approval"] = json!(waiting);
+    }
+    out
 }
 
 /// The Actions pass over the contributed repositories of the source forge (operating model R10, R11). Reads each one;
@@ -2035,9 +2055,15 @@ fn gitlab_lfs_off(
     Ok(())
 }
 
+/// A private copy of a public primary: publishing it waits for an approval.
+fn waits_for_approval(repo: &Repository, copy: &Value) -> bool {
+    !repo.private && copy["is_private"] == json!(true)
+}
+
 /// Makes sure the Bitbucket project `dest.namespace` exists in the workspace (created on demand, private exactly when the
-/// repository is) and, for a copy that already exists, that it sits in it. Going PUBLIC moves the copy first (a public
-/// project may hold a private repository); going PRIVATE moves it only once the copy itself is private (a private project
+/// repository is) and, for a copy that already exists, that it sits in it. A project never holds both kinds: a copy
+/// that is still private although its primary is public stays where it is until it is made public (publishing needs an
+/// approval, and nothing here publishes); the next pass then moves it. Going PRIVATE moves it only once the copy itself is private (a private project
 /// refuses a public repository), so the visibility change comes first and the move follows on the next pass.
 /// Returns what it did, for the report.
 fn bitbucket_place(
@@ -2064,6 +2090,9 @@ fn bitbucket_place(
         }
         if repo.private && value["is_private"] != json!(true) {
             return Ok("held-until-private");
+        }
+        if waits_for_approval(repo, value) {
+            return Ok("waits-for-publishing-approval");
         }
         if !write {
             return Ok("move-planned");
@@ -2919,13 +2948,13 @@ mod tests {
             "in-place"
         );
         assert!(io.1.is_empty());
-        // a copy that is still private, whose primary became public: moved to PUB first (project exists)
+        // the copy was made public (the approval was carried out): moved into PUB
         let mut io = Seq(vec![("GET", 200), ("PUT", 200)], vec![]);
         assert_eq!(
             place(
                 false,
                 &mut io,
-                Some(json!({"project":{"key":"PRV"},"is_private":true})),
+                Some(json!({"project":{"key":"PRV"},"is_private":false})),
                 true
             ),
             "moved"
@@ -2937,6 +2966,18 @@ mod tests {
                 "PUT /2.0/repositories/o/r"
             ]
         );
+        // no approval, no move: the copy is still private, so it stays in the private project
+        let mut io = Seq(vec![], vec![]);
+        assert_eq!(
+            place(
+                false,
+                &mut io,
+                Some(json!({"project":{"key":"PRV"},"is_private":true})),
+                true
+            ),
+            "waits-for-publishing-approval"
+        );
+        assert!(io.1.is_empty());
         // the primary became private but the copy is still public: held, no call (the visibility change comes first)
         let mut io = Seq(vec![], vec![]);
         assert_eq!(
@@ -2976,7 +3017,7 @@ mod tests {
             place(
                 false,
                 &mut io,
-                Some(json!({"project":{"key":"PRV"},"is_private":true})),
+                Some(json!({"project":{"key":"PRV"},"is_private":false})),
                 false
             ),
             "move-planned"
