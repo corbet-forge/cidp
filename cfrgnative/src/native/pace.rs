@@ -169,6 +169,10 @@ impl Lag {
             .unwrap_or(0);
         (times.len() as u64, oldest)
     }
+    /// Forgets every entry `live` does not name.
+    pub fn retain(&mut self, live: &std::collections::BTreeSet<String>) {
+        self.first_seen.retain(|key, _| live.contains(key));
+    }
     /// How many are pending and the age in seconds of the oldest.
     pub fn report(&self, now: u64) -> (u64, u64) {
         let oldest = self

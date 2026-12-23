@@ -739,6 +739,18 @@ pub fn run(options: &Options) -> Result<()> {
         eprintln!("cfrg settings: {deferred} repositories left for the next run (deadline)");
     }
 
+    // A whole run also forgets what no row can still be pending for: a copy that was once planned and is now absent, waiting
+    // for the gate, held or gone kept its entry for good, and the run failed on its age every night.
+    if options.repository.is_none() && deferred == 0 {
+        lag.retain(
+            &rows
+                .iter()
+                .filter(|r| may_be_pending(r))
+                .map(lag_key)
+                .collect(),
+        );
+    }
+
     let mut summary = serde_json::Map::new();
     let mut totals: BTreeMap<String, Count> = BTreeMap::new();
     for ((provider, org), count) in &counts {
@@ -811,6 +823,19 @@ pub fn run(options: &Options) -> Result<()> {
         return Err("Some copies were not brought in line; see the report".into());
     }
     Ok(())
+}
+
+/// Whether a copy in this row's state may still have corrections waiting: they are planned or held back by a budget, the gate
+/// or a stop, or this run could not tell.
+fn may_be_pending(row: &Value) -> bool {
+    match row["state"].as_str() {
+        Some(
+            "planned" | "write-budget-spent" | "gate-rate-limited" | "gate-kill-switch"
+            | "stopped-by-service" | "error" | "drift",
+        ) => true,
+        Some("not-owned") => row["should_own"] == true,
+        _ => false,
+    }
 }
 
 /// Whether a copy row lets its repository be stamped: only a copy with nothing left to write or to find out.
@@ -919,6 +944,27 @@ fn refused(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_whole_run_forgets_the_lag_of_copies_that_cannot_be_pending_any_more() {
+        let mut lag = pace::Lag::default();
+        for source in ["o/planned", "o/waiting", "o/gone", "o/owned-later"] {
+            lag.observe(&format!("github:{source}"), true, 1);
+        }
+        let rows = [
+            json!({"provider":"github", "source":"o/planned", "state":"planned"}),
+            json!({"provider":"github", "source":"o/waiting", "state":"waiting-for-gate"}),
+            json!({"provider":"github", "source":"o/owned-later", "state":"not-owned", "should_own":false}),
+        ];
+        lag.retain(
+            &rows
+                .iter()
+                .filter(|r| may_be_pending(r))
+                .map(lag_key)
+                .collect(),
+        );
+        assert_eq!(lag.report(11), (1, 10));
+    }
 
     fn options(dir: &std::path::Path, provider: Option<&str>) -> Options {
         let placement = dir.join("placement.json");
