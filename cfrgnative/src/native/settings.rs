@@ -294,7 +294,9 @@ pub fn run(options: &Options) -> Result<()> {
         &creds,
         &mut placement,
         &mut book.tap(&mut io, &source),
-        None,
+        // A run for one repository (a placement) derives that row only, as the `native` step does: deriving the whole forge
+        // first cost every placement some 25 minutes of reads.
+        options.repository.as_deref(),
     )?;
     placement.validate()?;
     let mut rows = Vec::new();
@@ -791,7 +793,12 @@ pub fn run(options: &Options) -> Result<()> {
         .collect();
     // What is left, in one object: only `errors` and `absent` are findings. A declared hold, a copy the GitHub gate has not
     // created yet or has paused, are waiting states that exit 0.
-    let (pending, oldest) = lag.report(pace::Clock::now(&clock));
+    let (pending, oldest) = judged(
+        &lag,
+        options.repository.as_deref(),
+        &rows,
+        pace::Clock::now(&clock),
+    );
     if write {
         lag.save(&lag_file);
     }
@@ -833,6 +840,22 @@ pub fn run(options: &Options) -> Result<()> {
         return Err("Some copies were not brought in line; see the report".into());
     }
     Ok(())
+}
+
+/// What this run answers for: the whole lag book, or, for a run of one repository, the entries of the copies it looked at. A
+/// run of one repository forgets nothing, so another repository's old entry in its book made every placement fail.
+fn judged(lag: &pace::Lag, repository: Option<&str>, rows: &[Value], now: u64) -> (u64, u64) {
+    if repository.is_none() {
+        return lag.report(now);
+    }
+    let mine: Vec<u64> = rows
+        .iter()
+        .map(lag_key)
+        .collect::<std::collections::BTreeSet<_>>()
+        .iter()
+        .filter_map(|key| lag.age_of(key, now))
+        .collect();
+    (mine.len() as u64, mine.into_iter().max().unwrap_or(0))
 }
 
 /// Whether a copy in this row's state may still have corrections waiting: they are planned or held back by a budget, the gate
@@ -975,6 +998,16 @@ mod tests {
                 .collect(),
         );
         assert_eq!(lag.report(11), (1, 10));
+    }
+
+    #[test]
+    fn a_run_of_one_repository_is_not_judged_by_anothers_old_entry() {
+        let mut lag = pace::Lag::default();
+        lag.observe("bitbucket:o/old", true, 0);
+        lag.observe("bitbucket:o/mine", true, 90);
+        let rows = [json!({"provider":"bitbucket", "source":"o/mine", "state":"planned"})];
+        assert_eq!(judged(&lag, Some("o/mine"), &rows, 100), (1, 10));
+        assert_eq!(judged(&lag, None, &rows, 100), (2, 100));
     }
 
     fn options(dir: &std::path::Path, provider: Option<&str>) -> Options {
