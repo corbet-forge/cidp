@@ -1062,6 +1062,18 @@ impl<'a> Planner<'a> {
         });
     }
 
+    /// The live objects of the `--only` repositories. One that is not there (absent, or redirecting after a rename) is
+    /// left out: the loop of the declared repositories then reports it absent or creates it, as in a full run.
+    fn named_repositories(&self) -> Result<BTreeMap<String, RepositoryView>> {
+        let mut repos = BTreeMap::new();
+        for name in &self.only_order {
+            if let Probe::Found(repo) = self.admin.probe_repository(&repo_id(name)?)? {
+                repos.insert(repo.full_name.clone(), *repo);
+            }
+        }
+        Ok(repos)
+    }
+
     /// The plan for the organizations and the repositories. Returns the number of changes and the drift.
     fn run_repositories(&mut self) -> Result<(u32, Vec<Drift>)> {
         let declaration = self.declaration;
@@ -1077,11 +1089,16 @@ impl<'a> Planner<'a> {
                 .into_iter()
                 .map(|o| (o.name.clone(), o))
                 .collect();
-        let mut repos: BTreeMap<String, RepositoryView> =
+        // `--only` reads the named repositories by name, so that an entry elsewhere that cannot be read does not fail
+        // the run.
+        let mut repos: BTreeMap<String, RepositoryView> = if self.only.is_some() {
+            self.named_repositories()?
+        } else {
             all_pages(|page| self.admin.search_repositories(page))?
                 .into_iter()
                 .map(|r| (r.full_name.clone(), r))
-                .collect();
+                .collect()
+        };
         if self.only.is_none() {
             for (name, entry) in declared_orgs {
                 let Some(live) = live_orgs.get(name) else {

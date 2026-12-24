@@ -226,7 +226,11 @@ fn a_named_repository_absent_is_reported_and_not_a_failure() {
     assert!(changes >= 1, "{changes}");
     let _ = drift;
     for p in repo_requests(&fake) {
-        assert!(p.starts_with("/repos/team/a"), "{p}");
+        // the absent name is asked for, as the script asks
+        assert!(
+            p.starts_with("/repos/team/a") || p == "/repos/team/gone",
+            "{p}"
+        );
     }
 }
 
@@ -240,11 +244,8 @@ fn an_absent_named_repository_that_is_not_declared_is_reported() {
         .out
         .lines()
         .contains(&json!({"repository": "team/nowhere", "state": "absent"})));
-    assert!(
-        repo_requests(&fake).is_empty(),
-        "{:?}",
-        repo_requests(&fake)
-    );
+    // asked for by name, and nothing else is read
+    assert_eq!(repo_requests(&fake), ["/repos/team/nowhere"]);
 }
 
 #[test]
@@ -558,7 +559,11 @@ fn concurrently_an_absent_named_repository_is_reported() {
         .contains(&json!({"repository": "team/gone", "state": "absent"})));
     assert!(*changes >= 1, "{changes}");
     for p in repo_requests(&fake) {
-        assert!(p.starts_with("/repos/team/a"), "{p}");
+        // the absent name is asked for, as the script asks
+        assert!(
+            p.starts_with("/repos/team/a") || p == "/repos/team/gone",
+            "{p}"
+        );
     }
 }
 

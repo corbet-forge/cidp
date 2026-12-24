@@ -157,3 +157,20 @@ fn a_dispatch_without_an_answer_fails_the_repository_and_is_no_drift() {
     assert!(!out.contains("ci-dispatch"), "{out}");
     assert!(out.contains(r#""failed""#), "{out}");
 }
+
+/// `--only` reads its repositories by name: a listing that cannot be read elsewhere does not fail the run.
+#[test]
+fn only_reads_the_named_repositories_by_name() {
+    let fake = base();
+    fake.failing("/repos/search", 500);
+    let names = ["team/x".to_owned()];
+    let declaration =
+        declared(json!({"visibility": "private", "settings": {"description": "new"}}));
+    assert!(apply(&fake, &declaration).result.is_err());
+    let (admin, editor) = pair(&fake);
+    let mut options = Options::new(&[], None);
+    options.only = Some(names.to_vec());
+    let plan = apply_with(&declaration, &admin, &editor, options);
+    assert!(plan.result.is_ok(), "{}", plan.out.text());
+    assert!(!fake.writes().is_empty(), "{}", plan.out.text());
+}
