@@ -15,7 +15,12 @@ const VISIBILITY_KEYS: [&str; 4] = ["private", "visibility", "internal", "is_pri
 pub(crate) fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
     let forge = || Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
     (
-        administer(forge(), fake.clone(), None),
+        // the reads of the program: a half object is refused
+        administer(
+            forge(),
+            Arc::new(crate::complete::CompleteObjects(fake.clone())),
+            None,
+        ),
         // the apply transport of the program: every write goes through the visibility guard
         editor(
             forge(),

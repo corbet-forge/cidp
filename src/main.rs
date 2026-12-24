@@ -21,6 +21,7 @@
 //! Exit status: 0 done; 1 the run failed; 2 a usage error; 3 drift.
 mod adaptive;
 mod check;
+mod complete;
 mod declaration;
 mod derive;
 mod global_objects;
@@ -47,6 +48,8 @@ mod tests_failures;
 mod tests_global;
 #[cfg(test)]
 mod tests_guards;
+#[cfg(test)]
+mod tests_halves;
 #[cfg(test)]
 mod tests_objects;
 #[cfg(test)]
@@ -483,7 +486,8 @@ fn client(cli: &Cli) -> Result<(Transport, cidf::Forge, cidf::Token), String> {
     });
     let address = cli.forge_url.as_deref().unwrap_or(FORGE);
     let forge = cidf::Forge::new(cidf::Kind::Forgejo, address).map_err(|e| e.to_string())?;
-    let inner: Arc<dyn cidf::http::Http> = Arc::new(client);
+    // the innermost layer: a half object is an unreadable answer for every reader above
+    let inner: Arc<dyn cidf::http::Http> = Arc::new(complete::CompleteObjects(client));
     Ok((Arc::new(adaptive::Adaptive::new(inner)), forge, token))
 }
 
