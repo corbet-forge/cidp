@@ -385,6 +385,8 @@ fn main() -> ExitCode {
     }
     // from here on in the spelling the declaration or the placement has, each once
     cli.only = known;
+    // Said before anything is done with them (the defaults are relative to the current directory).
+    eprintln!("cidp: {}", files_used(&cli, &declaration_path));
     match cli.mode {
         Mode::ForbiddenList => {
             print!("{}", validate::forbidden_list(&declaration));
@@ -816,6 +818,30 @@ fn options(cli: &Cli, state_dir: Option<PathBuf>, placement: &Placement) -> plan
         options.only = Some(cli.only.clone());
     }
     options
+}
+
+/// The files and folders this run reads, as one line.
+fn files_used(cli: &Cli, declaration: &std::path::Path) -> String {
+    let mut line = format!(
+        "declaration {}, placement {}",
+        declaration.display(),
+        cli.placement
+            .as_deref()
+            .unwrap_or(std::path::Path::new(PLACEMENT))
+            .display()
+    );
+    if matches!(cli.mode, Mode::Plan | Mode::Apply | Mode::Check) {
+        let secrets = cli.secrets.display();
+        match &cli.token_dir {
+            Some(dir) => line += &format!(", tokens {}", dir.display()),
+            None => line += &format!(", tokens {secrets}"),
+        }
+        match &cli.secret_dir {
+            Some(dir) => line += &format!(", hook secrets {}", dir.display()),
+            None => line += &format!(", hook secrets {secrets}"),
+        }
+    }
+    line
 }
 
 /// The `check` gate: never the walk, one read per location. Forgejo through the administering client (read-only
