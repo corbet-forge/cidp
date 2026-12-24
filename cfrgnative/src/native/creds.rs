@@ -29,8 +29,25 @@ pub fn credentialed(creds: &Creds, placement: &mut Placement, from: usize) {
         });
     }
     for (name, n) in skipped {
-        eprintln!("{name}: skipped ({n} destinations): no {name} credential mounted");
+        say(format!(
+            "{name}: skipped ({n} destinations): no {name} credential mounted"
+        ));
     }
+}
+
+#[cfg(not(test))]
+fn say(line: String) {
+    eprintln!("{line}");
+}
+
+// The unit tests keep the lines: printed by a run without capture, they read as tests that were skipped, and such a run
+// is not kept.
+#[cfg(test)]
+thread_local!(static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+
+#[cfg(test)]
+fn say(line: String) {
+    SAID.with_borrow_mut(|said| said.push(line));
 }
 
 #[cfg(test)]
@@ -60,6 +77,10 @@ mod tests {
            {"provider":"bitbucket","endpoint":{"origin":"https://api.bitbucket.org","token_env":"CFRG_BITBUCKET_TOKEN"},"namespace":"CORE","mirror_user":"u","password_env":"CFRG_BITBUCKET_TOKEN","interval_seconds":28800}]}]}"#;
         let p = placement(&c, doc).unwrap();
         assert!(p.repositories.iter().all(|r| r.destinations.is_empty()));
+        assert_eq!(
+            SAID.take(),
+            ["Bitbucket: skipped (1 destinations): no Bitbucket credential mounted"]
+        );
     }
 
     #[test]
