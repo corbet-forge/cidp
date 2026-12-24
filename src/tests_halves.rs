@@ -272,3 +272,96 @@ fn a_repository_view_without_a_field_that_decides_a_write_is_not_written() {
     let plan = apply(&fake, &declaration);
     failed_without_a_write(&fake, &plan, "a repository without ");
 }
+
+/// Hooks and deploy keys as the forge answers them: 30 entries a page unless the request says, the total in a header.
+/// `beyond`: how many more entries the header claims than the lists hold.
+struct Paged {
+    fake: Arc<FakeForgejo>,
+    beyond: usize,
+}
+
+impl Http for Paged {
+    fn send(&self, request: &Request) -> cidf::Result<Response> {
+        let mut response = crate::tests_repos::Whole(self.fake.clone()).send(request)?;
+        let path = request.url.split('?').next().unwrap_or_default();
+        if request.method == Method::Get && (path.ends_with("/hooks") || path.ends_with("/keys")) {
+            let asked = |key: &str, default: usize| {
+                request
+                    .url
+                    .split(['?', '&'])
+                    .find_map(|p| p.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+                    .unwrap_or(default)
+            };
+            let all: Vec<Value> = serde_json::from_slice(&response.body).unwrap();
+            let size = asked("limit", 30).min(30);
+            let page: Vec<&Value> = all
+                .iter()
+                .skip((asked("page", 1) - 1) * size)
+                .take(size)
+                .collect();
+            response.body = json!(page).to_string().into_bytes();
+            response.headers.push((
+                "x-total-count".into(),
+                (all.len() + self.beyond).to_string(),
+            ));
+        }
+        Ok(response)
+    }
+}
+
+/// One hook and one key more than a page, every one of them declared; applied over `Paged`.
+fn thirty_one(beyond: usize) -> (Arc<FakeForgejo>, Plan) {
+    let fake = base();
+    let (mut hooks, mut keys) = (Vec::new(), Vec::new());
+    for n in 0..31 {
+        let url = format!("https://h.example/{n}");
+        let key = format!("ssh-ed25519 AAAA{n}");
+        fake.hook(
+            "team/x",
+            json!({"id": n + 1, "type": "gitea", "active": true, "events": ["push"],
+                   "config": {"url": url, "content_type": "json"}}),
+        );
+        fake.deploy_key(
+            "team/x",
+            json!({"id": n + 1, "title": format!("k{n}"), "key": key, "read_only": true}),
+        );
+        hooks.push(json!({"type": "gitea", "url": url, "events": ["push"],
+                          "secret": "secrets/hook.enc"}));
+        keys.push(json!({"title": format!("k{n}"), "key": key, "read_only": true}));
+    }
+    let declaration = declared(
+        json!({"visibility": "private", "hooks": hooks, "deploy_keys": keys,
+               "settings": {"has_actions": false}}),
+    );
+    let forge = || Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
+    let paged = Paged {
+        fake: fake.clone(),
+        beyond,
+    };
+    let admin = cidf::administer(
+        forge(),
+        Arc::new(crate::complete::CompleteObjects(paged)),
+        None,
+    );
+    let (_, editor) = pair(&fake);
+    let plan = apply_with(&declaration, &admin, &editor, Options::new(&[], None));
+    (fake, plan)
+}
+
+#[test]
+fn the_thirty_first_hook_and_key_are_not_created_a_second_time() {
+    let (fake, plan) = thirty_one(0);
+    assert!(plan.result.is_ok(), "{}", plan.out.text());
+    let writes: Vec<String> = fake
+        .writes()
+        .iter()
+        .map(|w| format!("{:?} {}", w.method, w.path))
+        .collect();
+    assert!(writes.is_empty(), "{writes:?}");
+}
+
+#[test]
+fn a_total_beyond_what_could_be_read_is_an_error_and_nothing_is_written() {
+    let (fake, plan) = thirty_one(1);
+    failed_without_a_write(&fake, &plan, "31 of the 32 entries");
+}

@@ -148,11 +148,66 @@ pub(crate) fn objects(answer: &mut Value) -> Vec<&mut Value> {
     }
 }
 
+/// The lists of one repository that Forgejo answers in pages (`X-Total-Count`, no `Link`; 30 entries when no page is
+/// asked for) and `cidf` reads with one request: a declared entry beyond the page would look missing.
+fn paged_list(url: &str) -> bool {
+    !url.contains('?')
+        && matches!(
+            segments(url).as_deref(),
+            Some(["repos", _, _, "hooks" | "keys"])
+        )
+}
+
+/// Every page of such a list as one answer: until the forge's total is reached, or a page brings nothing new.
+fn every_page<H: Http>(http: &H, request: &Request) -> cidf::Result<Response> {
+    let mut all: Vec<Value> = Vec::new();
+    for page in 1.. {
+        let mut asked = request.clone();
+        asked.url = format!("{}?limit=50&page={page}", request.url);
+        let mut response = http.send(&asked)?;
+        if !(200..300).contains(&response.status) {
+            return Ok(response);
+        }
+        let Ok(Value::Array(objects)) = serde_json::from_slice(&response.body) else {
+            return Ok(response); // no list: the reader refuses it itself
+        };
+        let had = all.len();
+        for object in objects {
+            if !all.contains(&object) {
+                all.push(object);
+            }
+        }
+        let total = response
+            .header("x-total-count")
+            .and_then(|t| t.parse::<usize>().ok());
+        if all.len() == had || total.is_some_and(|t| all.len() >= t) {
+            if total.is_some_and(|t| all.len() < t) {
+                return Err(Error::Answer(format!(
+                    "{} of the {} entries of {}",
+                    all.len(),
+                    total.unwrap_or_default(),
+                    request.url
+                )));
+            }
+            response.body = Value::Array(all).to_string().into_bytes();
+            return Ok(response);
+        }
+    }
+    Err(Error::Answer(format!(
+        "a list without an end: {}",
+        request.url
+    )))
+}
+
 pub struct CompleteObjects<H>(pub H);
 
 impl<H: Http> Http for CompleteObjects<H> {
     fn send(&self, request: &Request) -> cidf::Result<Response> {
-        let response = self.0.send(request)?;
+        let response = if request.method == Method::Get && paged_list(&request.url) {
+            every_page(&self.0, request)?
+        } else {
+            self.0.send(request)?
+        };
         if request.method != Method::Get || !(200..300).contains(&response.status) {
             return Ok(response);
         }
