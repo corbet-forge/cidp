@@ -287,7 +287,7 @@ pub struct Planner<'a> {
     failed_names: HashSet<String>,
     /// `--only`: the named repositories (lower case), for membership; `None` is a full run.
     only: Option<HashSet<String>>,
-    /// `--only`: the named repositories (lower case) in command-line order,
+    /// `--only`: the named repositories as given, each once, in command-line order,
     /// duplicates removed; absent names are reported in this order.
     only_order: Vec<String>,
     /// The adaptive gate of this run's transport, when the run was built
@@ -365,14 +365,14 @@ impl<'a> Planner<'a> {
             let mut seen: HashSet<String> = HashSet::new();
             names
                 .iter()
-                .map(|n| n.to_lowercase())
-                .filter(|n| seen.insert(n.clone()))
+                .filter(|n| seen.insert(n.to_lowercase()))
+                .cloned()
                 .collect()
         });
         let only: Option<HashSet<String>> = options
             .only
             .as_ref()
-            .map(|_| only_order.iter().cloned().collect());
+            .map(|_| only_order.iter().map(|n| n.to_lowercase()).collect());
         let mut planner = Self {
             declaration,
             admin,
@@ -1193,9 +1193,10 @@ impl<'a> Planner<'a> {
                 .filter_map(|d| d.fields.get("repository").and_then(Value::as_str))
                 .collect();
             for name in &self.only_order {
-                if !renamed.contains(name.as_str())
-                    && !repos.keys().any(|r| r.to_lowercase() == *name)
-                    && !self.failed_names.iter().any(|r| r.to_lowercase() == *name)
+                let same = |other: &str| other.to_lowercase() == name.to_lowercase();
+                if !renamed.iter().any(|r| same(r))
+                    && !repos.keys().any(|r| same(r))
+                    && !self.failed_names.iter().any(|r| same(r))
                 {
                     self.report
                         .line(&obj! {"repository" => name, "state" => "absent"});
@@ -1502,6 +1503,10 @@ impl<'a> Planner<'a> {
             .load(std::sync::atomic::Ordering::SeqCst);
         if unprobed > 0 && self.only.is_none() {
             summary.insert("ci_unprobed".to_owned(), json!(unprobed));
+        }
+        // a run of named repositories says so, with their names
+        if self.only.is_some() {
+            summary.insert("only".to_owned(), json!(self.only_order));
         }
         self.report.line(&summary);
         if let Some(failure) = self.failure.take() {

@@ -207,6 +207,24 @@ struct Cli {
     script: Vec<String>,
 }
 
+/// The calls `--only` is refused in: a mode other than plan and apply, and together with `--state-dir` (a run of named
+/// repositories publishes no verdict and keeps no probe cache).
+fn only_refusal(cli: &Cli) -> Option<String> {
+    if cli.only.is_empty() {
+        return None;
+    }
+    if !matches!(cli.mode, Mode::Plan | Mode::Apply) {
+        let mode = cli.mode.to_possible_value();
+        let mode = mode.as_ref().map_or("this mode", |v| v.get_name());
+        return Some(format!("--only applies to plan and apply, not to {mode}"));
+    }
+    cli.state_dir.as_ref().map(|_| {
+        "--only cannot be combined with --state-dir: a run of named repositories publishes no verdict and keeps no \
+         probe cache"
+            .to_owned()
+    })
+}
+
 fn fail(error: impl std::fmt::Display) -> ExitCode {
     eprintln!("cidp: {error}");
     ExitCode::from(1)
@@ -262,6 +280,10 @@ fn main() -> ExitCode {
     };
     cli.secrets_explicit = matches.value_source("secrets") == Some(ValueSource::CommandLine);
     if let Err(message) = custom_forge_rules(&cli) {
+        eprintln!("cidp: {message}");
+        return ExitCode::from(2);
+    }
+    if let Some(message) = only_refusal(&cli) {
         eprintln!("cidp: {message}");
         return ExitCode::from(2);
     }
@@ -347,7 +369,7 @@ fn main() -> ExitCode {
     // command exits 2. With no known name it is refused. With `--skip-unknown` neither counts against the call: the
     // exit is that of the known ones, and with none of them there is nothing to do.
     let (known, unknown) = known_names(&cli.only, &declaration, &placement);
-    if !unknown.is_empty() && matches!(cli.mode, Mode::Plan | Mode::Apply) {
+    if !unknown.is_empty() {
         let names = unknown.join(", ");
         if known.is_empty() && !cli.skip_unknown {
             eprintln!("cidp: --only: in neither the declaration nor the placement: {names}");
@@ -357,8 +379,9 @@ fn main() -> ExitCode {
         if known.is_empty() {
             return ExitCode::SUCCESS;
         }
-        cli.only = known;
     }
+    // from here on in the spelling the declaration or the placement has, each once
+    cli.only = known;
     match cli.mode {
         Mode::ForbiddenList => {
             print!("{}", validate::forbidden_list(&declaration));
@@ -398,9 +421,7 @@ fn main() -> ExitCode {
             &placement_text,
         )),
         Mode::Apply => {
-            // `--state-dir` is not consulted with `--only`: the verdict of a one-repository reconciliation would
-            // stand for the whole forge, so a restricted run is a plain apply and exits with the script's code.
-            if let (Some(directory), true) = (&cli.state_dir, cli.only.is_empty()) {
+            if let Some(directory) = &cli.state_dir {
                 // the verdict mode: the unit that calls it must never be failed by the run (exit 0 in every case)
                 verdict::advisory_apply(
                     directory.clone(),
@@ -599,15 +620,7 @@ fn plan_mode(
         Arc::new(cidf::http::ReadOnly(gate.clone())),
         Some(token.clone()),
     );
-    let mut options = options(
-        cli,
-        if cli.only.is_empty() {
-            cli.state_dir.clone()
-        } else {
-            None
-        },
-        placement,
-    );
+    let mut options = options(cli, cli.state_dir.clone(), placement);
     options.declaration_text = Some(declaration_text.to_owned());
     options.placement_text = Some(placement_text.to_owned());
     let admin_maker: Arc<dyn Fn() -> cidf::Admin + Send + Sync> = {
@@ -756,23 +769,30 @@ fn prepared(
 }
 
 /// The `--only` names the declaration or the placement (declared, placed for copying, or a contributed fork) knows, in
-/// any case of letters, and the others.
+/// any case of letters, and the others. A known name comes back in the declaration's spelling, else the contributed
+/// fork's, else the placement's, and once, in the order of the command line.
 fn known_names(
     only: &[String],
     declaration: &Declaration,
     placement: &Placement,
 ) -> (Vec<String>, Vec<String>) {
-    let all: std::collections::HashSet<String> = declaration
+    let spelled: std::collections::HashMap<String, String> = placement
         .repositories
-        .keys()
-        .cloned()
-        .chain(placement.repositories.iter().map(|r| r.path.clone()))
+        .iter()
+        .map(|r| r.path.clone())
         .chain(placement.contributed_paths())
-        .map(|name| name.to_lowercase())
+        .chain(declaration.repositories.keys().cloned())
+        .map(|name| (name.to_lowercase(), name))
         .collect();
-    only.iter()
-        .cloned()
-        .partition(|name| all.contains(&name.to_lowercase()))
+    let (mut known, mut unknown) = (Vec::new(), Vec::new());
+    for name in only {
+        match spelled.get(&name.to_lowercase()) {
+            Some(spelling) if !known.contains(spelling) => known.push(spelling.clone()),
+            Some(_) => {}
+            None => unknown.push(name.clone()),
+        }
+    }
+    (known, unknown)
 }
 
 /// The options of a run: the contributed projects of the placement, the state directory and the two request budgets.
@@ -865,6 +885,35 @@ fn exit_of(result: plan::Result<(u32, Vec<plan::Drift>)>) -> ExitCode {
         Ok((_, drift)) if drift.is_empty() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(DRIFT_EXIT),
         Err(e) => fail(e),
+    }
+}
+
+#[cfg(test)]
+mod only_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_declared_or_placed_name_is_accepted_in_any_case() {
+        let declaration = Declaration::parse(
+            r#"{"schema":1,"organizations":{},"repositories":{"team/Mixed":{"visibility":"public"}}}"#,
+        )
+        .unwrap();
+        let placement = Placement::parse_native(
+            r#"{"repositories":[{"path":"team/placed","private":true},{"path":"team/mixed","private":false}],
+                "contributed":[{"forks":["https://git.corbet.ch/team/Fork"]}]}"#,
+        )
+        .unwrap();
+        let names = [
+            "team/mixed",
+            "team/PLACED",
+            "team/fork",
+            "team/Mixed",
+            "team/gone",
+        ];
+        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        let (known, unknown) = known_names(&names, &declaration, &placement);
+        assert_eq!(known, ["team/Mixed", "team/placed", "team/Fork"]);
+        assert_eq!(unknown, ["team/gone"]);
     }
 }
 

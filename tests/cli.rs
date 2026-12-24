@@ -125,6 +125,37 @@ fn skip_unknown_passes_over_unknown_names_without_failing() {
     }
 }
 
+/// `--only` belongs to plan and apply, and publishes no verdict: every other call with it is a usage error before
+/// anything is read.
+#[test]
+fn only_is_refused_outside_plan_and_apply_and_with_a_state_dir() {
+    for mode in [
+        "validate",
+        "check",
+        "forbidden-list",
+        "moved-list",
+        "signed-push-list",
+        "shadow",
+        "contexts",
+        "runners",
+    ] {
+        let (code, stderr) = run(&[mode, "--only", "team/tool"]);
+        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert!(
+            stderr.contains("--only applies to plan and apply"),
+            "{stderr}"
+        );
+    }
+    for mode in ["plan", "apply"] {
+        let (code, stderr) = run(&[mode, "--only", "team/tool", "--state-dir", "state"]);
+        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert!(
+            stderr.contains("cannot be combined with --state-dir"),
+            "{stderr}"
+        );
+    }
+}
+
 /// A run that fails (here: no token) exits 1, never 2 (not ported) or 3 (drift).
 #[test]
 fn a_failed_run_exits_1() {

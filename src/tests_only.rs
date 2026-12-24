@@ -750,3 +750,24 @@ fn only_probes_named_repositories_whatever_the_budgets() {
         .iter()
         .all(|p| !p.starts_with("/repos/team/b/contents")));
 }
+
+/// The summary of a run of named repositories says which they were, in the order given and each once; a full run's does
+/// not have the key.
+#[test]
+fn the_summary_of_a_named_run_names_its_repositories() {
+    let (fake, d) = three_repos();
+    let plan = run_with(
+        &d,
+        &admin_of(&fake),
+        only_options(&["team/gone", "team/a", "team/A"], None),
+    );
+    plan.result.as_ref().unwrap();
+    let lines = plan.out.lines();
+    assert_eq!(
+        lines.last().unwrap()["only"],
+        json!(["team/gone", "team/a"])
+    );
+    let full = run_with(&d, &admin_of(&fake), Options::new(&contributed(), None));
+    full.result.as_ref().unwrap();
+    assert!(full.out.lines().last().unwrap().get("only").is_none());
+}
