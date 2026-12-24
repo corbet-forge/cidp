@@ -331,7 +331,7 @@ dependencies = [
 [[package]]
 name = "cfrgl"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#aae407c850c359b06bdcced5457e442c8a6a5aaa"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#bc787663ba0e7ef6c7d3914e4b6bb94b98580fcd"
 dependencies = [
  "process-wrap",
  "serde_json",
@@ -352,10 +352,10 @@ dependencies = [
  "cfrgu",
  "cghb",
  "cglb",
- "cidk",
  "clap",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml",
 ]
 
@@ -444,17 +444,6 @@ dependencies = [
  "sha1",
  "sha2 0.11.3",
  "ureq",
-]
-
-[[package]]
-name = "cidk"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidk?branch=main#b4553fd187339dbaa99cdf05a4fd4e18b70380b6"
-dependencies = [
- "cfrgf",
- "cfrgl",
- "cghb",
- "tokio",
 ]
 
 [[package]]
@@ -1884,7 +1873,7 @@ dependencies = [
 [[package]]
 name = "pyjson"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#aae407c850c359b06bdcced5457e442c8a6a5aaa"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#bc787663ba0e7ef6c7d3914e4b6bb94b98580fcd"
 dependencies = [
  "serde_json",
 ]

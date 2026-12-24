@@ -12,7 +12,6 @@ cfrgg.workspace = true
 cfrgl.workspace = true
 cfrgp.workspace = true
 cfrgu.workspace = true
-cidk.workspace = true
 cfgj.workspace = true
 cglb.workspace = true
 cbkt.workspace = true
@@ -20,6 +19,7 @@ cghb.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 toml.workspace = true
 
 [lints]

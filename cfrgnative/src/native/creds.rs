@@ -1,12 +1,13 @@
-//! The placement-specific credential rule for `cfrg native`: the credential reader itself is
-//! [`cidk::creds::Creds`]; here a placement loses the destinations whose credential is not
+//! The placement-specific credential rule for `cfrg native`: the credential provider itself is
+//! [`Creds`]; here a placement loses the destinations whose credential is not
 //! mounted (Bitbucket), naming each skipped provider once in the log.
 use cfrgf::endpoint::Provider;
 use cfrgl::Result;
 use cfrgp::native::Placement;
 use std::collections::BTreeMap;
 
-pub use cidk::creds::Creds;
+mod token;
+pub use token::Creds;
 
 /// The placement without the destinations whose credential is not mounted, each provider named once in the log.
 pub fn placement(creds: &Creds, document: &[u8]) -> Result<Placement> {
