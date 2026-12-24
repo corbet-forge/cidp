@@ -1804,12 +1804,13 @@ impl<'a> Planner<'a> {
                 );
             }
             Err(error) => {
-                let status = match error {
-                    cidf::Error::Status { status, .. } => Value::Number(status.into()),
-                    cidf::Error::Unauthorized(_) => Value::Number(401.into()),
-                    cidf::Error::Forbidden(_) => Value::Number(403.into()),
-                    cidf::Error::RateLimited { .. } => Value::Number(429.into()),
-                    other => Value::String(other.to_string()),
+                // A finding is what the forge answered. Without an answer nothing is known: the repository fails.
+                let status: u16 = match error {
+                    cidf::Error::Status { status, .. } => status,
+                    cidf::Error::Unauthorized(_) => 401,
+                    cidf::Error::Forbidden(_) => 403,
+                    cidf::Error::RateLimited { .. } => 429,
+                    other => return Err(other.into()),
                 };
                 self.found(
                     "ci-dispatch-failed",

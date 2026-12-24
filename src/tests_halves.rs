@@ -1,8 +1,10 @@
 //! Half answers: what the forge states incompletely, or does not answer, fails and writes nothing.
 use crate::plan::Options;
 use crate::tests::*;
-use crate::tests_repos::{apply_with, pair};
+use crate::tests_repos::{apply_with, apply_with_dispatcher, pair};
+use cidf::http::{Http, Method, Request, Response};
 use cidf::testing::FakeForgejo;
+use cidf::{connect, Forge, Kind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -117,4 +119,41 @@ fn a_half_stated_global_object_is_never_created_a_second_time() {
         "redirect_uris": ["http://127.0.0.1/"], "confidential_client": false}]);
     let plan = apply(&fake, &declaration);
     failed_without_a_write(&fake, &plan, "an OAuth2 application without name");
+}
+
+/// The dispatch POST never gets an answer.
+struct NoAnswer(Arc<FakeForgejo>);
+
+impl Http for NoAnswer {
+    fn send(&self, request: &Request) -> cidf::Result<Response> {
+        if request.method == Method::Post && request.url.ends_with("/dispatches") {
+            return Err(cidf::Error::Transport {
+                kind: cidf::TransportKind::Limit,
+                detail: "timed out".into(),
+            });
+        }
+        self.0.send(request)
+    }
+}
+
+#[test]
+fn a_dispatch_without_an_answer_fails_the_repository_and_is_no_drift() {
+    let fake = base();
+    fake.file("team/x", ".ci/ccid.toml");
+    fake.file("team/x", ".forgejo/workflows/ci.yml");
+    let (admin, editor) = pair(&fake);
+    let forge = Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
+    let api = connect(forge, Arc::new(NoAnswer(fake.clone())), None);
+    let plan = apply_with_dispatcher(
+        &declared(json!({"visibility": "private", "settings": {"has_wiki": true}})),
+        &admin,
+        &editor,
+        Some(&*api),
+        Options::new(&[], None),
+    );
+    let error = plan.result.as_ref().map(|_| ()).unwrap_err();
+    assert!(error.0.contains("timed out"), "{}", error.0);
+    let out = plan.out.text();
+    assert!(!out.contains("ci-dispatch"), "{out}");
+    assert!(out.contains(r#""failed""#), "{out}");
 }
