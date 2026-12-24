@@ -261,3 +261,30 @@ fn pushes_to_early_names_do_not_starve_the_late_ones() {
         }
     }
 }
+
+/// The verdict counts what the CI probe budget did not reach, so that a healthy state hides no switch that was never
+/// judged.
+#[test]
+fn the_verdict_counts_what_the_probe_budget_did_not_reach() {
+    let fake = forge_of_four();
+    let verdict = tempfile::tempdir().unwrap();
+    let judged = Judged::default();
+    let mut options = Options::new(&[], None);
+    options.judged = judged.clone();
+    options.budget = 2;
+    advisory(
+        verdict.path(),
+        Duration::from_secs(60),
+        || 1,
+        &Unreached::default(),
+        &judged,
+        move || match run(fake, false, true, options).0 {
+            Ok(_) => Ok(Vec::new()),
+            Err(e) => Err(crate::plan::Failure(e)),
+        },
+    );
+    let status: Value =
+        serde_json::from_str(&std::fs::read_to_string(verdict.path().join("status.json")).unwrap())
+            .unwrap();
+    assert_eq!(status["ci_unprobed"], 3);
+}

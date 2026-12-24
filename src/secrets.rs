@@ -2,6 +2,7 @@
 //! It is held in a [`cidf::Token`] (never printed) and goes nowhere but the `Authorization` header.
 use regex::Regex;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -55,6 +56,8 @@ pub struct Secrets {
     directory: Option<PathBuf>,
     root: PathBuf,
     brain: PathBuf,
+    /// The command that decrypts, `sops`; a test puts a stand-in here.
+    sops: Vec<OsString>,
     cache: Mutex<HashMap<String, String>>,
 }
 
@@ -67,6 +70,7 @@ impl Secrets {
             directory: directory.map(Path::to_path_buf),
             root: root.to_path_buf(),
             brain: brain.to_path_buf(),
+            sops: vec!["sops".into()],
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -84,8 +88,9 @@ impl Secrets {
         }
     }
 
-    fn sops(args: &[&str], file: &Path) -> Result<String, String> {
-        let output = Command::new("sops")
+    fn sops(&self, args: &[&str], file: &Path) -> Result<String, String> {
+        let output = Command::new(&self.sops[0])
+            .args(&self.sops[1..])
             .args(args)
             .arg(file)
             .stderr(Stdio::null())
@@ -116,7 +121,7 @@ impl Secrets {
                     std::fs::read_to_string(directory.join(format!("brain__{file}__{key}")))
                         .map_err(|e| format!("The hook secret cannot be read: {relative}: {e}"))?
                 }
-                None => Self::sops(
+                None => self.sops(
                     &["--decrypt", "--extract", &format!("[\"{key}\"]")],
                     &self.brain.join(file),
                 )?,
@@ -128,7 +133,7 @@ impl Secrets {
                     std::fs::read_to_string(directory.join(relative.replace('/', "__")))
                         .map_err(|e| format!("The hook secret cannot be read: {relative}: {e}"))?
                 }
-                None => Self::sops(
+                None => self.sops(
                     &[
                         "--decrypt",
                         "--input-type",
@@ -157,7 +162,7 @@ impl Secrets {
         let blob = match &self.directory {
             Some(directory) => std::fs::read_to_string(directory.join(relative.replace('/', "__")))
                 .map_err(|e| format!("The secret cannot be read: {relative}: {e}"))?,
-            None => Self::sops(
+            None => self.sops(
                 &[
                     "--decrypt",
                     "--input-type",
@@ -228,6 +233,32 @@ mod tests {
             .unwrap_err()
             .contains("not one value"));
         assert!(secrets.get("secrets/absent.enc").is_err());
+    }
+
+    #[test]
+    fn without_a_directory_one_value_is_extracted_by_sops() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stand-in.sh");
+        let asked = dir.path().join("asked");
+        std::fs::write(
+            &script,
+            format!(
+                "printf '%s\\n' \"$@\" > '{}'\necho from-sops\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        let mut secrets =
+            Secrets::new(None, Path::new("/nonexistent"), Path::new("/brain/secrets"));
+        secrets.sops = vec!["sh".into(), script.into()];
+        assert_eq!(
+            secrets.get("brain:forge.yml:webhook_secret").unwrap(),
+            "from-sops"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&asked).unwrap(),
+            "--decrypt\n--extract\n[\"webhook_secret\"]\n/brain/secrets/forge.yml\n"
+        );
     }
 
     #[test]

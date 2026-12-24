@@ -152,6 +152,20 @@ fn rate_limited(response: &Response) -> bool {
             && header(&response.headers, "x-ratelimit-remaining").is_some_and(|v| v.trim() == "0"))
 }
 
+/// What a repeated read says, so that a slow forge shows in the run's log: the address without its query, the wait, and
+/// the answer or the transport's error, cut short.
+fn retry_line(request: &Request, outcome: &cidf::Result<Response>, wait: Duration) -> String {
+    let url = request.url.split('?').next().unwrap_or_default();
+    let why = match outcome {
+        Ok(response) => format!("status {}", response.status),
+        Err(error) => error.to_string().chars().take(200).collect(),
+    };
+    format!(
+        "cidp: read repeated after {} s: {url}: {why}",
+        wait.as_secs_f64()
+    )
+}
+
 /// A slot of the gate, held for one exchange and given back when it ends, by a panic too.
 struct Slot<'a, H: Http>(&'a Adaptive<H>);
 
@@ -294,8 +308,8 @@ impl<H: Http> Http for Adaptive<H> {
                     let wait = self.on_bad(stated);
                     if read_only && retries < 6 {
                         retries += 1;
+                        eprintln!("{}", retry_line(request, &outcome, wait));
                         // the wait itself is taken by `acquire`, for every thread alike
-                        let _ = wait;
                         continue;
                     }
                     return outcome;
