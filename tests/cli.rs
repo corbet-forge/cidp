@@ -442,3 +442,51 @@ fn contexts_fails_closed_without_a_file_on_a_missing_file_and_on_a_malformed_fil
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains("ci.yml: unparsable ("), "{stderr}");
 }
+
+/// A read that is asked for again says so on stderr, so that a slow forge shows in the run's log. The forge here is a
+/// socket that answers the first request with 503 and every later one with 404.
+#[test]
+fn a_repeated_read_is_said_on_stderr_and_the_run_says_its_files() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (number, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let status = if number == 0 {
+                "503 Service Unavailable\r\nRetry-After: 0"
+            } else {
+                "404 Not Found"
+            };
+            let _ = stream.write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let declaration = temp.path().join("declaration.json");
+    let placement = temp.path().join("placement.json");
+    let token = temp.path().join("token");
+    std::fs::write(
+        &declaration,
+        r#"{"schema": 1, "organizations": {}, "repositories": {}}"#,
+    )
+    .unwrap();
+    std::fs::write(&placement, r#"{"repositories": []}"#).unwrap();
+    std::fs::write(&token, "stand-in\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cidp"))
+        .args(["plan", "--forge-url", &address])
+        .args(["--forge-token-file", token.to_str().unwrap()])
+        .args(["--declaration", declaration.to_str().unwrap()])
+        .args(["--placement", placement.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cidp: read repeated after"), "{stderr}");
+    let used = format!("cidp: declaration {}", declaration.display());
+    assert!(stderr.contains(&used), "{stderr}");
+}
