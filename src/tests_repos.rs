@@ -1,10 +1,12 @@
 //! Apply for organizations and repositories (`scripts/forge-state.test.py`: the creates, settings, topics, visibility,
 //! organization description and derived-CI groups) against `cidf::testing::FakeForgejo`, and the rule that a plan has no
 //! way to write.
+use crate::complete::{objects, required, Is};
 use crate::plan::{Failure, Options, Planner};
 use crate::report::Report;
 use crate::tests::*;
 use crate::validate::validate;
+use cidf::http::{Http, Method, Request, Response};
 use cidf::testing::{FakeForgejo, Logged};
 use cidf::{administer, editor, Admin, Editor, Forge, Kind};
 use serde_json::{json, Value};
@@ -12,13 +14,68 @@ use std::sync::Arc;
 
 const VISIBILITY_KEYS: [&str; 4] = ["private", "visibility", "internal", "is_private"];
 
+/// The stand-in forge states only what a case gave it; Forgejo states every field. So a field the program requires is
+/// added with its empty value, except to an object a case marks `_half`, and to an organization (`tests::org`).
+pub(crate) struct Whole(pub Arc<FakeForgejo>);
+
+impl Http for Whole {
+    fn send(&self, request: &Request) -> cidf::Result<Response> {
+        let mut response = self.0.send(request)?;
+        if request.method != Method::Get || !(200..300).contains(&response.status) {
+            return Ok(response);
+        }
+        let Some((what, fields)) = required(&request.url) else {
+            return Ok(response);
+        };
+        let Ok(mut answer) = serde_json::from_slice::<Value>(&response.body) else {
+            return Ok(response);
+        };
+        if what != "an organization" {
+            for object in objects(&mut answer) {
+                if object.get("_half").is_some() {
+                    continue;
+                }
+                let Some(object) = object.as_object_mut() else {
+                    continue;
+                };
+                for (field, is) in fields {
+                    let name = &field[1..];
+                    let empty = match (is, name) {
+                        (Is::Flag, _) => json!(false),
+                        (Is::AnyText, _) => json!(""),
+                        (Is::ListOrNull | Is::MapOrNull, _) => Value::Null,
+                        (Is::Text, "updated_at") => json!("2026-01-01T00:00:00Z"),
+                        (Is::Number, "id") if what == "a repository" => json!(object
+                            .get("full_name")
+                            .and_then(Value::as_str)
+                            .map_or(0, |n| n
+                                .bytes()
+                                .fold(7_u64, |a, b| a.wrapping_mul(31) + u64::from(b))
+                                % 1_000_000_007)),
+                        _ => continue,
+                    };
+                    if let Some((outer, inner)) = name.split_once('/') {
+                        if let Some(map) = object.get_mut(outer).and_then(Value::as_object_mut) {
+                            map.entry(inner).or_insert(empty);
+                        }
+                    } else {
+                        object.entry(name).or_insert(empty);
+                    }
+                }
+            }
+        }
+        response.body = answer.to_string().into_bytes();
+        Ok(response)
+    }
+}
+
 pub(crate) fn pair(fake: &Arc<FakeForgejo>) -> (Admin, Editor) {
     let forge = || Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap();
     (
         // the reads of the program: a half object is refused
         administer(
             forge(),
-            Arc::new(crate::complete::CompleteObjects(fake.clone())),
+            Arc::new(crate::complete::CompleteObjects(Whole(fake.clone()))),
             None,
         ),
         // the apply transport of the program: every write goes through the visibility guard
@@ -101,7 +158,7 @@ fn writes_to(fake: &FakeForgejo, prefix: &str) -> Vec<Logged> {
 fn apply_creates_on_a_404_and_reconciles_the_rest_in_the_same_run() {
     let fake = Arc::new(FakeForgejo::new());
     crate::tests::org(&fake, "team", 7, "public");
-    let decl = create_declaration(true, json!({"has_wiki": false}));
+    let decl = create_declaration(true, json!({"has_wiki": true}));
     let plan = apply(&decl, &fake);
     let (changes, drift) = plan.result.unwrap();
     assert_eq!((changes, drift.len()), (2, 0));
@@ -130,7 +187,7 @@ fn apply_creates_on_a_404_and_reconciles_the_rest_in_the_same_run() {
         (
             cidf::http::Method::Patch,
             "/repos/team/new",
-            Some(json!({"has_wiki": false}))
+            Some(json!({"has_wiki": true}))
         )
     );
     assert!(plan
@@ -140,7 +197,7 @@ fn apply_creates_on_a_404_and_reconciles_the_rest_in_the_same_run() {
     let made = fake.stored_repo("team/new").unwrap();
     assert_eq!(
         (&made["private"], &made["description"], &made["has_wiki"]),
-        (&json!(true), &json!("new repo"), &json!(false))
+        (&json!(true), &json!("new repo"), &json!(true))
     );
     no_visibility_write(&fake);
     // converged: a second run writes nothing

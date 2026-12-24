@@ -46,9 +46,10 @@ fn apply(fake: &Arc<FakeForgejo>, declaration: &Value) -> Plan {
 #[test]
 fn a_half_stated_repository_object_is_never_deleted() {
     let whole_hook = json!({"id": 5, "type": "gitea", "active": true, "events": ["push"],
-                            "config": {"url": "https://h.example/", "content_type": "json"}});
+                            "branch_filter": "", "config": {"url": "https://h.example/", "content_type": "json"}});
     let without = |object: &Value, pointer: &str| {
         let mut half = object.clone();
+        half["_half"] = json!(true); // `Whole` leaves it as it is
         let (parent, field) = pointer.rsplit_once('/').unwrap();
         half.pointer_mut(parent)
             .unwrap()
@@ -86,8 +87,14 @@ fn a_half_stated_repository_object_is_never_deleted() {
         failed_without_a_write(&fake, &plan, what);
     }
     for (rule, what) in [
-        (json!({"enable_push": true}), "without rule_name"),
-        (json!({"rule_name": "main"}), "without enable_push"),
+        (
+            json!({"enable_push": true, "_half": true}),
+            "without rule_name",
+        ),
+        (
+            json!({"rule_name": "main", "_half": true}),
+            "without enable_push",
+        ),
     ] {
         let fake = base();
         fake.protection("team/x", rule);
@@ -115,7 +122,7 @@ fn an_organization_read_without_the_fields_sent_back_is_not_written() {
 fn a_half_stated_global_object_is_never_created_a_second_time() {
     let fake = base();
     fake.system_hook(
-        json!({"id": 1, "type": "forgejo", "active": true, "events": ["push"], "config": {}, "_system": true}),
+        json!({"id": 1, "type": "forgejo", "active": true, "events": ["push"], "branch_filter": "", "config": {}, "_system": true, "_half": true}),
     );
     let mut declaration =
         declared(json!({"visibility": "private", "settings": {"has_wiki": true}}));
@@ -125,7 +132,9 @@ fn a_half_stated_global_object_is_never_created_a_second_time() {
     failed_without_a_write(&fake, &plan, "a system hook without config.url");
 
     let fake = base();
-    fake.oauth2_application(json!({"id": 2, "redirect_uris": [], "confidential_client": false}));
+    fake.oauth2_application(
+        json!({"id": 2, "redirect_uris": [], "confidential_client": false, "_half": true}),
+    );
     let mut declaration =
         declared(json!({"visibility": "private", "settings": {"has_wiki": true}}));
     declaration["oauth2_applications"] = json!([{"name": "cli",
@@ -248,4 +257,18 @@ fn only_reads_the_named_repositories_by_name() {
     let plan = apply_with(&declaration, &admin, &editor, options);
     assert!(plan.result.is_ok(), "{}", plan.out.text());
     assert!(!fake.writes().is_empty(), "{}", plan.out.text());
+}
+
+#[test]
+fn a_repository_view_without_a_field_that_decides_a_write_is_not_written() {
+    let fake = base();
+    repo(
+        &fake,
+        "team/x",
+        true,
+        json!({"default_branch": "main", "id": 1, "updated_at": "t", "_half": true}),
+    );
+    let declaration = declared(json!({"visibility": "private", "settings": {"has_wiki": true}}));
+    let plan = apply(&fake, &declaration);
+    failed_without_a_write(&fake, &plan, "a repository without ");
 }
