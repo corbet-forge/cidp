@@ -113,7 +113,7 @@ of the infra repository; the file is written byte for byte as those wrote it.
 `--placement` has no default: the caller names the file. `pyjson` (Python's JSON text) is taken from the library letter
 `cidl` on its `main` branch, the same source as `cfrgl`.
 
-The `cidp` release (`v<version>`) publishes both `cidp` and `cidp-placement` as static Linux x86_64 binaries
+The `cidp` release (tag `cidp-v<version>`) publishes both `cidp` and `cidp-placement` as static Linux x86_64 binaries
 (`cidp-v<version>-x86_64-unknown-linux-musl` and `cidp-placement-v<version>-x86_64-unknown-linux-musl`).
 
 ## Build
