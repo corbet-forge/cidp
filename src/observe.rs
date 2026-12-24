@@ -9,7 +9,7 @@
 //! by the planner.
 
 use crate::adaptive::Adaptive;
-use crate::derive::rendered_pr_contexts;
+use crate::derive::derived_pr_contexts;
 use crate::plan::Failure;
 use crate::plan::{CiState, ObservationInputs, Probed, CI_PROBE_TTL, CODE_MANIFESTS};
 use cidf::http::Http;
@@ -25,8 +25,6 @@ pub struct Observed {
     /// Rendered contexts, when the protection read was taken (see
     /// `protection_needed`). `Some` only when contexts were read.
     pub contexts: Option<Vec<String>>,
-    /// `(file name, reason)` of each rendered workflow that cannot be read.
-    pub unreadable: Vec<(String, String)>,
     /// The branch protections of the repository, when read.
     pub protections: Option<Vec<cidf::BranchProtection>>,
     /// Forbidden commits found present.
@@ -144,9 +142,6 @@ pub fn protection_gated(ci: Option<CiState>, skipped_by_declaration: bool) -> Op
     Some(state)
 }
 
-/// The contexts of one repository's rendered workflows, and `(file name, reason)` of each that cannot be read.
-pub(crate) type RenderedContexts = (Vec<String>, Vec<(String, String)>);
-
 /// What one probe read returns: the answer, its new cache entries, the requests it spent.
 pub(crate) type ProbeOutcome<T> = (Option<T>, Vec<(String, Probed)>, u32);
 
@@ -235,17 +230,14 @@ pub fn observe_contexts(
     probes: &BTreeMap<String, Probed>,
     now: f64,
     mut purse: impl Purse,
-) -> Result<ProbeOutcome<RenderedContexts>, Failure> {
+) -> Result<ProbeOutcome<Vec<String>>, Failure> {
     let key = format!(
         "pr:{}",
         repo.id.map_or_else(|| name.to_owned(), |id| id.to_string())
     );
     if let Some(Probed::Contexts(seen)) = probes.get(&key) {
-        if let Some(unreadable) = &seen.unreadable {
-            if seen.at == repo.updated_at && now - seen.time < CI_PROBE_TTL {
-                let answer = (seen.contexts.clone(), unreadable.clone());
-                return Ok((Some(answer), Vec::new(), 0));
-            }
+        if seen.at == repo.updated_at && now - seen.time < CI_PROBE_TTL {
+            return Ok((Some(seen.contexts.clone()), Vec::new(), 0));
         }
     }
     if purse.left() < 2 {
@@ -275,9 +267,9 @@ pub fn observe_contexts(
             .ok_or_else(|| Failure(format!("the forge answered 404 for {path} of {name}")))?;
         workflows.push((file, text));
     }
-    let (contexts, notes, unreadable) = rendered_pr_contexts(&workflows);
+    let (contexts, notes) = derived_pr_contexts(&workflows);
     Ok((
-        Some((contexts.clone(), unreadable.clone())),
+        Some(contexts.clone()),
         vec![(
             key,
             Probed::Contexts(crate::plan::CachedContexts {
@@ -285,7 +277,6 @@ pub fn observe_contexts(
                 time: now,
                 contexts,
                 notes,
-                unreadable: Some(unreadable),
             }),
         )],
         spent,
@@ -361,7 +352,6 @@ pub fn observe_one(
     };
 
     let mut contexts = None;
-    let mut unreadable = Vec::new();
     let mut protections = None;
     let mut protection_error = None;
     if protection_gated(ci, inputs.protection_skipped).is_some() {
@@ -373,8 +363,7 @@ pub fn observe_one(
             let (got, ctx_entries, _) =
                 observe_contexts(admin, &inputs.name, &inputs.repo, &local, inputs.now, purse)?;
             entries.extend(ctx_entries);
-            if let Some((ctx, files)) = got {
-                unreadable = files;
+            if let Some(ctx) = got {
                 let non_empty = !ctx.is_empty();
                 contexts = Some(ctx);
                 if non_empty {
@@ -392,7 +381,6 @@ pub fn observe_one(
     Ok(Observed {
         ci,
         contexts,
-        unreadable,
         protections,
         history,
         ci_error,

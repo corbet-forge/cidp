@@ -7,7 +7,7 @@
 //! them when this was ported; and the part of the declared-list test that reads back a protection the declaration
 //! creates (the declared `branch_protections` are a later slice: only "nothing is derived there" is held).
 use crate::adaptive::Adaptive;
-use crate::derive::rendered_pr_contexts;
+use crate::derive::{derived_pr_contexts, rendered_pr_contexts};
 use crate::plan::{lock, Failure, Options, Planner, Unreached, CI_PROBE_TTL};
 use crate::report::Report;
 use crate::tests::*;
@@ -413,6 +413,16 @@ fn the_contexts_of_the_rendered_samples() {
         ]
     );
     assert!(!contexts.contains(&"hand / h (pull_request)".to_owned()));
+    // the same files made no YAML: the line reader takes from them what the parser takes from the whole ones
+    let broken: Vec<(String, String)> = samples
+        .iter()
+        .map(|(file, text)| {
+            let text = text.replacen("jobs:\n", "env: {}\nenv: {}\njobs:\n", 1);
+            (file.clone(), text)
+        })
+        .collect();
+    assert!(rendered_pr_contexts(&broken).0.is_empty());
+    assert_eq!(derived_pr_contexts(&broken).0, contexts);
 }
 
 #[test]
@@ -546,7 +556,7 @@ fn the_opt_out_must_be_false() {
 }
 
 #[test]
-fn a_rendered_file_that_cannot_be_read_leaves_the_rule_as_it_is() {
+fn a_rendered_file_that_is_no_yaml_still_corrects_the_rule() {
     let fake = forge_with_workflows();
     let twice =
         plain("ci", &["verify", "types"]).replacen("jobs:\n", "env: {}\nenv: {}\njobs:\n", 1);
@@ -557,7 +567,7 @@ fn a_rendered_file_that_cannot_be_read_leaves_the_rule_as_it_is() {
         .iter()
         .map(|l| l["repository"].clone())
         .collect();
-    assert_eq!(named, ["team/plain"]);
+    assert_eq!(named, ["team/plain", "team/wrong"]);
 }
 
 /// How the runs below answer: every request takes a moment, those about the repositories named in `late` longer, so

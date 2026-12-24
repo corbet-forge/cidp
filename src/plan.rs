@@ -121,10 +121,6 @@ pub(crate) struct CachedContexts {
     pub(crate) time: f64,
     pub(crate) contexts: Vec<String>,
     pub(crate) notes: Vec<String>,
-    /// `(file name, reason)` of each rendered workflow that cannot be read. Absent in an entry written before it
-    /// existed: read again.
-    #[serde(default)]
-    pub(crate) unreadable: Option<Vec<(String, String)>>,
 }
 
 /// An entry of the probe cache: the file holds both kinds.
@@ -1538,13 +1534,9 @@ impl<'a> Planner<'a> {
         Ok((self.changes, self.drift.clone()))
     }
 
-    /// The contexts of the default branch's rendered workflows and the files of them that cannot be read, or `None` when this run's budget is used up (the
+    /// The contexts of the default branch's rendered workflows, or `None` when this run's budget is used up (the
     /// next run reads it). Cached by repository id and `updated_at`.
-    fn pr_contexts(
-        &mut self,
-        name: &str,
-        repo: &RepositoryView,
-    ) -> Result<Option<crate::observe::RenderedContexts>> {
+    fn pr_contexts(&mut self, name: &str, repo: &RepositoryView) -> Result<Option<Vec<String>>> {
         // The serial path keeps the budget bookkeeping of the original:
         // observe_contexts spends the same requests (1 listing + one per
         // file).
@@ -1569,25 +1561,13 @@ impl<'a> Planner<'a> {
         Ok(got)
     }
 
-    /// One drift line for each rendered workflow of `name` that cannot be read: its jobs are unknown, so the rule stays
-    /// as it is, and the repository is not recorded as clean.
-    fn unreadable_workflows(&mut self, name: &str, files: &[(String, String)]) {
-        for (file, reason) in files {
-            self.found(
-                "ci-workflow-unreadable",
-                obj! {"repository" => name, "file" => file, "reason" => reason},
-            );
-        }
-    }
-
     /// Derived correction of an EXISTING branch protection: where a first-party repository whose CI is ccid-rendered
     /// already has a rule on its default branch, the rule's required status contexts are brought to exactly the jobs
     /// that always report on a pull request. CORRECTIONS only: no rule is created (a protection would end force pushes
     /// and deletion of main, which nobody gave up) and none is removed; the push fields are never written (the live
     /// `enable_push` is sent back unchanged); a rule that is a declared gate (a merge or push whitelist, protected
     /// files) is left alone; a repository that declares `branch_protections` (its complete list wins) or
-    /// `derived_protection: false` is skipped. Where a rendered workflow cannot be read the rule is left as it is and the
-    /// file is reported as drift.
+    /// `derived_protection: false` is skipped.
     fn derived_protections(
         &mut self,
         repos: &BTreeMap<String, RepositoryView>,
@@ -1645,8 +1625,6 @@ impl<'a> Planner<'a> {
         {
             return Err(error);
         }
-        let unreadable = self.observed.get(name).map(|obs| obs.unreadable.clone());
-        self.unreadable_workflows(name, &unreadable.unwrap_or_default());
         let (contexts, observed_rule) = if let Some(obs) = self.observed.get(name) {
             match (&obs.contexts, &obs.protections) {
                 (Some(ctx), Some(rules)) => {
@@ -1659,11 +1637,10 @@ impl<'a> Planner<'a> {
                 _ => return Ok(()),
             }
         } else {
-            let Some((contexts, unreadable)) = self.pr_contexts(name, repo)? else {
+            let Some(contexts) = self.pr_contexts(name, repo)? else {
                 self.budget_stopped.insert(name.clone());
                 return Ok(());
             };
-            self.unreadable_workflows(name, &unreadable);
             if contexts.is_empty() {
                 return Ok(());
             }
