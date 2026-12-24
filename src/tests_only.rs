@@ -135,7 +135,12 @@ fn concurrent_editor(gate: &Gate) -> Editor {
     )
 }
 
-fn run_concurrent(decl: &Value, fake: &Arc<FakeForgejo>, options: Options, apply: bool) -> Plan {
+pub(crate) fn run_concurrent(
+    decl: &Value,
+    fake: &Arc<FakeForgejo>,
+    options: Options,
+    apply: bool,
+) -> Plan {
     let out = Buf::default();
     let d = parse(decl).unwrap();
     validate(&d, None).unwrap();

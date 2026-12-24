@@ -765,6 +765,7 @@ impl<'a> Planner<'a> {
         }
         for (name, obs) in &observed {
             if obs.contexts.is_none()
+                && obs.protection_error.is_none()
                 && crate::observe::protection_gated(obs.ci, self.protection_skipped(name)).is_some()
             {
                 self.budget_stopped.insert(name.clone());
@@ -1299,6 +1300,9 @@ impl<'a> Planner<'a> {
                 }
                 self.isolated(name, |this| {
                     let present = if let Some(obs) = this.observed.get(name) {
+                        if let Some(error) = &obs.history_error {
+                            return Err(error.clone());
+                        }
                         obs.history.clone()
                     } else {
                         let oids = declared_repos.get(name).map_or(&[][..], |r| r.forbidden());
@@ -1369,11 +1373,13 @@ impl<'a> Planner<'a> {
                     );
                     continue;
                 }
-                if !self.first_party(name, repo, &owners) || self.failed_names.contains(name) {
+                if !self.first_party(name, repo, &owners) {
                     continue;
                 }
                 if let Some(obs) = self.observed.get(name) {
-                    if let Some(state) = obs.ci {
+                    if let Some(error) = obs.ci_error.clone() {
+                        self.repository_failed(name, error);
+                    } else if let Some(state) = obs.ci {
                         // the observer's requests were charged to the run's budget when it finished
                         pass_derived.insert(name.clone(), state);
                     } else {
@@ -1632,6 +1638,13 @@ impl<'a> Planner<'a> {
         // The observation already took the contexts and the protection
         // read when the gating admitted it; the serial path reads them
         // here (the same gating, the same reads).
+        if let Some(error) = self
+            .observed
+            .get(name)
+            .and_then(|obs| obs.protection_error.clone())
+        {
+            return Err(error);
+        }
         let unreadable = self.observed.get(name).map(|obs| obs.unreadable.clone());
         self.unreadable_workflows(name, &unreadable.unwrap_or_default());
         let (contexts, observed_rule) = if let Some(obs) = self.observed.get(name) {

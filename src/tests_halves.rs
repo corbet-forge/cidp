@@ -1,6 +1,7 @@
 //! Half answers: what the forge states incompletely, or does not answer, fails and writes nothing.
 use crate::plan::Options;
 use crate::tests::*;
+use crate::tests_only::run_concurrent;
 use crate::tests_repos::{apply_with, apply_with_dispatcher, pair};
 use cidf::http::{Http, Method, Request, Response};
 use cidf::testing::FakeForgejo;
@@ -156,6 +157,68 @@ fn a_dispatch_without_an_answer_fails_the_repository_and_is_no_drift() {
     let out = plan.out.text();
     assert!(!out.contains("ci-dispatch"), "{out}");
     assert!(out.contains(r#""failed""#), "{out}");
+}
+
+const OID: &str = "0123456789012345678901234567890123456789";
+
+fn both_paths(
+    fake_of: impl Fn() -> Arc<FakeForgejo>,
+    check: impl Fn(bool, &Arc<FakeForgejo>, Plan),
+) {
+    let declaration = declared(json!({"visibility": "private", "forbidden_commits": [OID]}));
+    let fake = fake_of();
+    let plan = apply(&fake, &declaration);
+    check(false, &fake, plan);
+    let fake = fake_of();
+    let options = Options::new(&[], None);
+    let plan = run_concurrent(&declaration, &fake, options, true);
+    check(true, &fake, plan);
+}
+
+fn with_ci() -> Arc<FakeForgejo> {
+    let fake = base();
+    fake.file("team/x", ".ci/ccid.toml");
+    fake.file("team/x", ".forgejo/workflows/ci.yml");
+    fake.commit("team/x", OID);
+    fake
+}
+
+#[test]
+fn a_history_that_cannot_be_read_leaves_the_derivation_of_ci() {
+    both_paths(
+        || {
+            let fake = with_ci();
+            fake.failing("/repos/team/x/git/commits", 403);
+            fake
+        },
+        |concurrent, fake, plan| {
+            assert!(plan.result.is_err(), "{concurrent}");
+            assert!(
+                fake.writes()
+                    .iter()
+                    .any(|w| w.path.ends_with("/repos/team/x")),
+                "{concurrent}: Actions are switched on all the same: {}",
+                plan.out.text()
+            );
+        },
+    );
+}
+
+#[test]
+fn a_ci_read_that_fails_leaves_the_history_finding() {
+    both_paths(
+        || {
+            let fake = with_ci();
+            fake.failing("/repos/team/x/contents", 403);
+            fake
+        },
+        |concurrent, _, plan| {
+            assert!(plan.result.is_err(), "{concurrent}");
+            let out = plan.out.text();
+            assert!(out.contains("forbidden-history"), "{concurrent}: {out}");
+            assert!(out.contains(r#""failed""#), "{concurrent}: {out}");
+        },
+    );
 }
 
 /// `--only` reads its repositories by name: a listing that cannot be read elsewhere does not fail the run.

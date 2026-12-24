@@ -31,6 +31,11 @@ pub struct Observed {
     pub protections: Option<Vec<cidf::BranchProtection>>,
     /// Forbidden commits found present.
     pub history: Vec<String>,
+    /// The three kinds of read fail apart: one that fails says nothing about the other two, so each is kept here and
+    /// reported where the planner uses that answer.
+    pub ci_error: Option<Failure>,
+    pub protection_error: Option<Failure>,
+    pub history_error: Option<Failure>,
     /// New probe-cache entries of this repository, merged serially.
     pub entries: Vec<(String, Probed)>,
 }
@@ -312,70 +317,87 @@ pub fn observe_one(
     purse: impl Purse,
 ) -> Result<Observed, Failure> {
     let mut entries: Vec<(String, Probed)> = Vec::new();
+    let history = if inputs.forbidden.is_empty() {
+        Ok(Vec::new())
+    } else {
+        observe_history(admin, &inputs.name, &inputs.forbidden)
+    };
+    let (history, history_error) = match history {
+        Ok(found) => (found, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     // The CI probe is taken exactly where the serial reconcile takes it:
     // for a first-party repository; an organization declared `"ci": false`
     // or a repository declared `settings.archived: true` gets the synthetic
     // off state without any read.
-    let (ci, ci_entries, _) = if inputs.ci_off_org || inputs.ci_off_archived {
-        (
-            Some(CiState {
-                ccid: false,
-                workflows: true,
-                requests: 0,
-                code: false,
-            }),
-            Vec::new(),
-            0,
-        )
+    let mut ci_error = None;
+    let ci = if inputs.ci_off_org || inputs.ci_off_archived {
+        Some(CiState {
+            ccid: false,
+            workflows: true,
+            requests: 0,
+            code: false,
+        })
     } else if inputs.probe_ci {
-        observe_ci(
+        match observe_ci(
             admin,
             &inputs.name,
             &inputs.repo,
             probes,
             inputs.now,
             inputs.ci_budget,
-        )?
+        ) {
+            Ok((state, ci_entries, _)) => {
+                entries.extend(ci_entries);
+                state
+            }
+            Err(error) => {
+                ci_error = Some(error);
+                None
+            }
+        }
     } else {
-        (None, Vec::new(), 0)
+        None
     };
-    entries.extend(ci_entries);
 
     let mut contexts = None;
     let mut unreadable = Vec::new();
     let mut protections = None;
+    let mut protection_error = None;
     if protection_gated(ci, inputs.protection_skipped).is_some() {
         let mut local = probes.clone();
         for (k, v) in &entries {
             local.insert(k.clone(), v.clone());
         }
-        let (got, ctx_entries, _) =
-            observe_contexts(admin, &inputs.name, &inputs.repo, &local, inputs.now, purse)?;
-        entries.extend(ctx_entries);
-        if let Some((ctx, files)) = got {
-            unreadable = files;
-            let non_empty = !ctx.is_empty();
-            contexts = Some(ctx);
-            if non_empty {
-                let id = crate::plan::repo_id_pub(&inputs.name)?;
-                protections = Some(admin.branch_protections(&id)?);
+        let read = (|| -> Result<(), Failure> {
+            let (got, ctx_entries, _) =
+                observe_contexts(admin, &inputs.name, &inputs.repo, &local, inputs.now, purse)?;
+            entries.extend(ctx_entries);
+            if let Some((ctx, files)) = got {
+                unreadable = files;
+                let non_empty = !ctx.is_empty();
+                contexts = Some(ctx);
+                if non_empty {
+                    let id = crate::plan::repo_id_pub(&inputs.name)?;
+                    protections = Some(admin.branch_protections(&id)?);
+                }
             }
-        }
+            Ok(())
+        })();
+        protection_error = read.err();
     } else {
         drop(purse);
     }
 
-    let history = if inputs.forbidden.is_empty() {
-        Vec::new()
-    } else {
-        observe_history(admin, &inputs.name, &inputs.forbidden)?
-    };
     Ok(Observed {
         ci,
         contexts,
         unreadable,
         protections,
         history,
+        ci_error,
+        protection_error,
+        history_error,
         entries,
     })
 }
