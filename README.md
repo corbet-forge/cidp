@@ -26,7 +26,7 @@ write, of a workflow without a name or with a `paths` or `paths-ignore` filter o
 not read `types` or `branches` filters of the trigger, two jobs of one name or a `${{ }}` expression in a job name (the key
 stands for it): a rendered workflow has none of them.
 
-Status: pilot (`0.2.1`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
+Status: pilot (`0.3.0`). Every mode of the script is here and tested against `cidf::testing::FakeForgejo` (the script's own
 tests carried over) and, read-only, against the live forge.
 
 | Mode | State |
