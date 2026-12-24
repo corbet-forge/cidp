@@ -62,7 +62,7 @@ fn plain(name: &str, jobs: &[&str]) -> String {
 
 fn forge_with_workflows() -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     let names = [
         "new", "wrong", "gate", "filtered", "plain", "declared", "optout", "manual",
     ];

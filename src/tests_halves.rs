@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// `team/x`, private, with no Actions yet.
 pub(crate) fn base() -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(
         &fake,
         "team/x",
@@ -97,6 +97,18 @@ fn a_half_stated_repository_object_is_never_deleted() {
         );
         failed_without_a_write(&fake, &plan, what);
     }
+}
+
+#[test]
+fn an_organization_read_without_the_fields_sent_back_is_not_written() {
+    let fake = Arc::new(FakeForgejo::new());
+    // `org` of the fake states no full_name, website or location
+    fake.org("team", 7, "public");
+    let mut declaration = declared(json!({"visibility": "private"}));
+    declaration["repositories"] = json!({});
+    declaration["organizations"]["team"]["description"] = json!("new");
+    let plan = apply(&fake, &declaration);
+    failed_without_a_write(&fake, &plan, "an organization without full_name");
 }
 
 #[test]

@@ -29,7 +29,7 @@ pub(crate) fn system_declaration() -> Value {
 
 fn forge() -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     fake

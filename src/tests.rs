@@ -631,9 +631,17 @@ pub(crate) struct Plan {
     pub(crate) out: Buf,
 }
 
+/// An organization with every field the forge writes.
+pub(crate) fn org(fake: &FakeForgejo, name: &str, id: u64, visibility: &str) {
+    fake.org_json(
+        json!({"id": id, "name": name, "username": name, "visibility": visibility,
+               "description": "", "full_name": "", "website": "", "location": ""}),
+    );
+}
+
 pub(crate) fn forge() -> (Arc<FakeForgejo>, Admin) {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     let admin = administer(
         Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
         fake.clone(),
@@ -711,7 +719,7 @@ fn identity_and_absence() {
     // identity changed
     let (fake2, admin2) = {
         let fake = Arc::new(FakeForgejo::new());
-        fake.org("team", 8, "public");
+        crate::tests::org(&fake, "team", 8, "public");
         let admin = administer(
             Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
             fake.clone(),
@@ -804,8 +812,8 @@ fn a_redirect_refuses_creation_and_counts_as_drift() {
 
 pub(crate) fn visibility_forge() -> (Arc<FakeForgejo>, Admin) {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "private"); // declared public
-    fake.org("other", 9, "public"); // undeclared: private
+    crate::tests::org(&fake, "team", 7, "private"); // declared public
+    crate::tests::org(&fake, "other", 9, "public"); // undeclared: private
     repo(&fake, "team/public", true, json!({})); // declared public
     repo(&fake, "team/deploy", false, json!({})); // declared private
     repo(&fake, "team/new", false, json!({})); // undeclared: private
@@ -965,7 +973,7 @@ fn the_summary_line_and_the_exit_inputs() {
 
 fn ci_forge() -> (Arc<FakeForgejo>, Admin) {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     for (n, name) in [
         "a", "b", "c", "contrib", "forked", "pulled", "old", "new", "empty",
     ]
@@ -1119,7 +1127,7 @@ fn ci_missing_is_reported_only_for_code_and_never_for_a_declared_exception() {
     assert!(kinds(&plan, "ci-missing").is_empty());
     for manifest in ["flake.nix", "pyproject.toml", "package.json", "go.mod"] {
         let fake = Arc::new(FakeForgejo::new());
-        fake.org("team", 7, "public");
+        crate::tests::org(&fake, "team", 7, "public");
         repo(
             &fake,
             "team/b",
@@ -1138,7 +1146,7 @@ fn ci_missing_is_reported_only_for_code_and_never_for_a_declared_exception() {
     }
     // not at the root
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(
         &fake,
         "team/b",
@@ -1161,7 +1169,7 @@ fn an_organization_without_ci_runs_nothing_and_is_never_probed() {
     decl["organizations"]["team"]["ci"] = json!(false);
     // the forge has Actions on for old and c
     let fake2 = Arc::new(FakeForgejo::new());
-    fake2.org("team", 7, "public");
+    crate::tests::org(&fake2, "team", 7, "public");
     repo(
         &fake2,
         "team/old",
@@ -1229,7 +1237,7 @@ fn probes_are_cached_by_updated_at_and_limited_per_run() {
     let (fake2, admin2) = {
         // a new forge for the changed `updated_at`, with the same cache directory
         let fake = Arc::new(FakeForgejo::new());
-        fake.org("team", 7, "public");
+        crate::tests::org(&fake, "team", 7, "public");
         repo(
             &fake,
             "team/b",
@@ -1271,7 +1279,7 @@ fn a_cache_entry_without_code_is_probed_again() {
     )
     .unwrap();
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(
         &fake,
         "team/a",

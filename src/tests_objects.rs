@@ -35,7 +35,7 @@ fn apply_options(decl: &Value, fake: &Arc<FakeForgejo>, options: Options) -> Pla
 
 fn objects_forge() -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({"has_wiki": false}));
     repo(&fake, "team/deploy", true, json!({}));
     fake
@@ -233,7 +233,7 @@ fn a_workflow_run_hook_with_another_secret_is_left_alone_until_rotation() {
                      "secret": "secrets/gate-webhook.enc"}),
         );
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/deploy", true, json!({}));
     fake.hook(
         "team/deploy",
@@ -555,7 +555,7 @@ fn a_forge_that_does_not_apply_object_writes_does_not_converge() {
 fn a_plan_writes_nothing_and_an_apply_writes_exactly_what_the_plan_lists() {
     let make = || {
         let fake = Arc::new(FakeForgejo::new());
-        fake.org("team", 7, "public");
+        crate::tests::org(&fake, "team", 7, "public");
         repo(&fake, "team/public", false, json!({"has_wiki": false}));
         repo(&fake, "team/deploy", true, json!({}));
         fake.protection(

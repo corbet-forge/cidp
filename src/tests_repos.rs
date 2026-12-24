@@ -100,7 +100,7 @@ fn writes_to(fake: &FakeForgejo, prefix: &str) -> Vec<Logged> {
 #[test]
 fn apply_creates_on_a_404_and_reconciles_the_rest_in_the_same_run() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     let decl = create_declaration(true, json!({"has_wiki": false}));
     let plan = apply(&decl, &fake);
     let (changes, drift) = plan.result.unwrap();
@@ -153,7 +153,7 @@ fn apply_creates_on_a_404_and_reconciles_the_rest_in_the_same_run() {
 #[test]
 fn a_public_declaration_creates_a_public_repository() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     let mut decl = create_declaration(true, json!({}));
     decl["repositories"]["team/new"]["visibility"] = json!("public");
     apply(&decl, &fake).result.unwrap();
@@ -164,7 +164,7 @@ fn a_public_declaration_creates_a_public_repository() {
 #[test]
 fn apply_does_not_create_without_the_flag() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     let plan = apply(&create_declaration(false, json!({})), &fake);
     assert!(plan
         .out
@@ -178,7 +178,7 @@ fn apply_does_not_create_without_the_flag() {
 #[test]
 fn a_redirect_refuses_creation_in_apply_too() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     fake.moved("team/new", "/api/v1/repos/team/renamed");
     let plan = apply(&create_declaration(true, json!({})), &fake);
     let (changes, drift) = plan.result.unwrap();
@@ -218,7 +218,7 @@ fn topics_are_replaced_as_a_set_read_back_and_left_alone_when_equal() {
     let mut d = declaration();
     d["repositories"]["team/public"]["topics"] = json!(["rust", "library"]);
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({"topics": ["stale"]}));
     repo(&fake, "team/deploy", true, json!({}));
     let plan = apply(&d, &fake);
@@ -241,7 +241,7 @@ fn settings_are_patched_with_the_difference_only_and_read_back() {
     d["repositories"]["team/public"]["settings"] =
         json!({"has_wiki": false, "description": "d", "has_issues": true});
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({"description": "other"}));
     repo(&fake, "team/deploy", true, json!({"has_actions": false}));
     apply(&d, &fake).result.unwrap();
@@ -260,7 +260,7 @@ fn a_forge_that_does_not_apply_a_write_fails_the_run_instead_of_pretending() {
     let mut d = declaration();
     d["repositories"]["team/public"]["settings"] = json!({"has_wiki": false});
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     fake.ignoring("/repos/team/public");
@@ -275,7 +275,7 @@ fn a_forge_that_does_not_apply_a_write_fails_the_run_instead_of_pretending() {
     let mut d = declaration();
     d["repositories"]["team/public"]["topics"] = json!(["rust"]);
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({"topics": []}));
     repo(&fake, "team/deploy", true, json!({}));
     fake.ignoring("/repos/team/public/topics");
@@ -306,7 +306,7 @@ fn an_organization_description_is_patched_with_the_live_fields_then_nothing() {
         "website": "https://team.example", "location": "Here", "description": "old"}),
     );
     fake.org_json(
-        json!({"id": 9, "name": "other", "visibility": "private", "description": "left alone"}),
+        json!({"id": 9, "name": "other", "visibility": "private", "description": "left alone", "full_name": "", "website": "", "location": ""}),
     );
     let mut d = declaration();
     d["organizations"]["team"]["description"] = json!("new");
@@ -360,7 +360,7 @@ fn an_organization_description_is_patched_with_the_live_fields_then_nothing() {
 
 fn ci_apply_forge() -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     for (n, name) in [
         "a", "b", "c", "contrib", "forked", "pulled", "old", "new", "empty",
     ]
@@ -470,7 +470,7 @@ fn a_declared_flag_is_an_exception_that_wins_in_apply() {
 #[test]
 fn an_organization_without_ci_gets_actions_off_everywhere() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(
         &fake,
         "team/old",
@@ -506,7 +506,7 @@ fn a_plan_reports_what_apply_then_does_and_writes_nothing() {
     let make = || {
         let fake = ci_apply_forge();
         fake.org_json(
-            json!({"id": 9, "name": "extra", "visibility": "public", "description": "x"}),
+            json!({"id": 9, "name": "extra", "visibility": "public", "description": "x", "full_name": "", "website": "", "location": ""}),
         );
         fake
     };
@@ -571,7 +571,7 @@ impl cidf::http::Http for Flaky {
 fn a_run_cut_after_two_writes_is_finished_by_the_next_without_repeating() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({"topics": []}));
     repo(&fake, "team/deploy", true, json!({}));
     let mut d = declaration();
@@ -639,7 +639,7 @@ fn a_run_cut_after_two_writes_is_finished_by_the_next_without_repeating() {
 
 fn dispatch_forge(extra: Value, with_workflow: bool) -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/main", true, extra);
     fake.file("team/main", ".ci/ccid.toml");
     if with_workflow {
@@ -796,7 +796,7 @@ fn archived_and_mirror_repositories_are_never_dispatched() {
 #[test]
 fn a_declared_public_for_a_live_private_is_never_written() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", true, json!({}));
     repo(&fake, "team/deploy", false, json!({}));
     let mut d = declaration();

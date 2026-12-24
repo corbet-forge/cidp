@@ -48,7 +48,15 @@ const DEPLOY_KEY: Fields = &[
 const PROTECTION: Fields = &[("/rule_name", Is::Text), ("/enable_push", Is::Flag)];
 const APPLICATION: Fields = &[("/id", Is::Number), ("/name", Is::Text)];
 
-/// The lists whose entries are compared and then written: what each entry must carry.
+/// Read before the description of an organization is written: the other three are sent back as they were read.
+const ORGANIZATION: Fields = &[
+    ("/description", Is::AnyText),
+    ("/full_name", Is::AnyText),
+    ("/website", Is::AnyText),
+    ("/location", Is::AnyText),
+];
+
+/// The answers whose objects are compared and then written: what each object must carry.
 fn required(url: &str) -> Option<(&'static str, Fields)> {
     let path = url.split('?').next().unwrap_or_default();
     let below = path.rsplit_once("/api/v1/")?.1;
@@ -58,6 +66,7 @@ fn required(url: &str) -> Option<(&'static str, Fields)> {
         ["repos", _, _, "branch_protections"] => Some(("a branch protection", PROTECTION)),
         ["admin", "hooks"] => Some(("a system hook", HOOK)),
         ["user", "applications", "oauth2"] => Some(("an OAuth2 application", APPLICATION)),
+        ["orgs", _] => Some(("an organization", ORGANIZATION)),
         _ => None,
     }
 }
@@ -73,8 +82,10 @@ impl<H: Http> Http for CompleteObjects<H> {
         let Some((what, fields)) = required(&request.url) else {
             return Ok(response);
         };
-        let Ok(Value::Array(objects)) = serde_json::from_slice(&response.body) else {
-            return Ok(response); // not a list: the reader refuses it itself
+        let objects = match serde_json::from_slice(&response.body) {
+            Ok(Value::Array(objects)) => objects,
+            Ok(object @ Value::Object(_)) => vec![object],
+            _ => return Ok(response), // no object: the reader refuses it itself
         };
         for object in &objects {
             for (field, is) in fields {

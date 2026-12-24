@@ -65,7 +65,7 @@ impl Http for Broken {
 /// Four ccid repositories `team/a` to `team/d` with Actions off.
 fn forge_of_four() -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     for (id, name) in ["a", "b", "c", "d"].iter().enumerate() {
         let name = format!("team/{name}");
         repo(

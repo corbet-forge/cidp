@@ -19,7 +19,7 @@ const WANTED: &str = "ci / verify (pull_request)";
 /// (`updated_at` moved).
 fn forge_of_ten(pushed: Option<usize>) -> Arc<FakeForgejo> {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     for n in 0..10 {
         let name = format!("team/r{n}");
         let at = if pushed == Some(n) { "t2" } else { "t1" };

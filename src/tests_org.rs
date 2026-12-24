@@ -77,7 +77,7 @@ fn secret_decl() -> Value {
 #[test]
 fn a_team_is_created_limited_to_its_repository_then_nothing() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     fake.team_json(
@@ -149,7 +149,7 @@ fn a_team_is_created_limited_to_its_repository_then_nothing() {
 #[test]
 fn an_extra_member_or_repository_is_removed_and_all_repositories_is_turned_off() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     let units: serde_json::Map<String, Value> = crate::org_objects::TEAM_UNITS
@@ -193,7 +193,7 @@ fn an_extra_member_or_repository_is_removed_and_all_repositories_is_turned_off()
 #[test]
 fn a_team_plan_writes_nothing() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     let (admin, _) = pair(&fake);
@@ -217,7 +217,7 @@ fn a_team_plan_writes_nothing() {
 #[test]
 fn without_members_the_members_are_left_alone() {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     let units: serde_json::Map<String, Value> = crate::org_objects::TEAM_UNITS
@@ -272,7 +272,7 @@ fn team_rules_are_refused_by_validate() {
 fn organization_secrets_are_created_once_then_nothing_and_rotation_is_explicit() {
     let dir = secret_dir();
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     let decl = secret_decl();
@@ -316,7 +316,7 @@ fn organization_secrets_are_created_once_then_nothing_and_rotation_is_explicit()
 fn an_organization_secret_plan_writes_nothing_and_foreign_secrets_are_left_alone() {
     let dir = secret_dir();
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(&fake, "team/public", false, json!({}));
     repo(&fake, "team/deploy", true, json!({}));
     fake.org_secret("team", "SOMETHING_ELSE", "mine");

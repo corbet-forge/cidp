@@ -20,7 +20,7 @@ fn ci_text(name: &str) -> String {
 /// The scenario: a ccid repository with a workflow and an existing protection (`team/ccid`), a plain one (`team/plain`), one with a forbidden commit (`team/hist`, present), an undeclared one (`team/free`), and an archived one (`team/old`). All clean except history drift on `team/hist`.
 fn scenario() -> (Arc<FakeForgejo>, Value) {
     let fake = Arc::new(FakeForgejo::new());
-    fake.org("team", 7, "public");
+    crate::tests::org(&fake, "team", 7, "public");
     repo(
         &fake,
         "team/ccid",
@@ -323,7 +323,7 @@ fn a_pushed_repository_is_the_only_one_read_again() {
     h.plan(&decl, false).result.unwrap();
     // A second fake, the same digests file, `team/plain` pushed (`updated_at` moved):
     let fake2 = Arc::new(FakeForgejo::new());
-    fake2.org("team", 7, "public");
+    crate::tests::org(&fake2, "team", 7, "public");
     repo(
         &fake2,
         "team/ccid",
