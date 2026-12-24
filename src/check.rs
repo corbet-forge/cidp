@@ -360,11 +360,19 @@ pub fn ssh_visibility(
             let body = answer
                 .json()
                 .map_err(|e| Failure(format!("{kind}/{path}: {e}")))?;
+            // An answer that does not say is no answer: never read as "not public", or the key alone would pass it.
             let public = if kind == "gitlab" {
-                body.get("visibility").and_then(serde_json::Value::as_str) == Some("public")
+                body.get("visibility")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|v| v == "public")
+                    .ok_or("visibility")
             } else {
-                body.get("is_private").and_then(serde_json::Value::as_bool) == Some(false)
-            };
+                body.get("is_private")
+                    .and_then(serde_json::Value::as_bool)
+                    .map(|private| !private)
+                    .ok_or("is_private")
+            }
+            .map_err(|field| Failure(format!("{kind}/{path}: no {field} in the answer")))?;
             if public {
                 return Ok(Visibility::Public);
             }
@@ -1186,6 +1194,23 @@ mod tests {
         assert!(
             ls.calls.lock().unwrap().is_empty(),
             "no key is offered on a forge error"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_answer_that_does_not_say_is_a_failure() {
+        let ls = FakeLsRemote::new(0);
+        for kind in ["gitlab", "bitbucket"] {
+            for body in [json!({}), json!([]), json!({"message": "x"})] {
+                let e =
+                    ssh_visibility(kind, "a/b", Path::new("/k"), &Opener(Ok(body.clone())), &ls)
+                        .unwrap_err();
+                assert!(e.0.contains("in the answer"), "{kind} {body}: {e}");
+            }
+        }
+        assert!(
+            ls.calls.lock().unwrap().is_empty(),
+            "half an answer never reaches the key"
         );
     }
 
