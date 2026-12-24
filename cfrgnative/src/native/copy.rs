@@ -153,22 +153,31 @@ pub fn is_copy_mirror(copy: Option<&Copy>, mirror: &Value) -> bool {
     })
 }
 
-/// The mirror a repository already has on the receiver (any path on the host
-/// counts as ours: a repository that was renamed still points at its old path).
-fn ours<'a>(copy: &Copy, mirrors: &'a [Value]) -> Result<Option<&'a Value>> {
+/// The mirrors a repository already has on the receiver (any path on the host
+/// counts as ours: a repository that was renamed still points at its old path):
+/// the one the copy works with, the wanted one before any other, and the rest.
+/// There should be no rest; if there is, it is reported and left alone, so that
+/// one repository with two mirrors never stops the pass of all the others.
+fn ours<'a>(copy: &Copy, path: &str, mirrors: &'a [Value]) -> (Option<&'a Value>, Vec<&'a Value>) {
     let prefix = format!("ssh://{}/", copy.host);
-    let mut found = mirrors.iter().filter(|m| {
-        m["remote_address"]
-            .as_str()
-            .is_some_and(|a| a.starts_with(&prefix))
+    let mut found: Vec<&Value> = mirrors
+        .iter()
+        .filter(|m| {
+            m["remote_address"]
+                .as_str()
+                .is_some_and(|a| a.starts_with(&prefix))
+        })
+        .collect();
+    let address = copy.address(path);
+    found.sort_by_key(|m| {
+        (
+            !current(copy, path, m),
+            m["remote_address"] != address.as_str(),
+        )
     });
+    let mut found = found.into_iter();
     let first = found.next();
-    if found.next().is_some() {
-        return Err(
-            "Several mirrors to the copy host on one repository; explicit repair required".into(),
-        );
-    }
-    Ok(first)
+    (first, found.collect())
 }
 
 /// The mirror is the one the copy wants: right address, SSH key, sync on commit.
@@ -257,7 +266,20 @@ pub fn reconcile(
             repository: &declared,
         };
         let mirrors = api.list(io)?;
-        let mut mirror = ours(copy, &mirrors)?.cloned();
+        let (kept, rest) = ours(copy, &repo.path, &mirrors);
+        let mut mirror = kept.cloned();
+        let extra: Vec<Value> = rest
+            .iter()
+            .map(|m| json!({"remote_name":m["remote_name"], "remote_address":m["remote_address"]}))
+            .collect();
+        if !extra.is_empty() {
+            eprintln!(
+                "cfrg copy: {}: more than one mirror to the copy host; one is kept in use, the others need a repair",
+                repo.path
+            );
+            report.push(json!({"source":repo.path, "state":"extra-mirrors", "mirrors":extra}));
+            incomplete = true;
+        }
         // An archived repository refuses a new push mirror. It cannot change, so
         // its copy is seeded once and verified; an existing mirror keeps working.
         if repo.archived && mirror.is_none() {
@@ -596,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_repository_replaces_the_mirror_a_wrong_interval_does_not_and_two_mirrors_stop_the_pass(
+    fn a_renamed_repository_replaces_the_mirror_a_wrong_interval_does_not_and_a_second_mirror_is_reported(
     ) {
         let mut forge = Forge::default()
             .repo(1, "org/new", false, false)
@@ -613,7 +635,15 @@ mod tests {
         );
 
         forge.mirror("org/new", "ssh://192.0.2.6/org/new.git", "10m0s");
-        assert!(reconcile(&copy(), &source(), &mut forge, &mut host, true, None).is_err());
+        forge.writes.clear();
+        let (rows, incomplete) =
+            reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap();
+        assert!(incomplete && forge.writes.is_empty(), "nothing is deleted");
+        assert_eq!(rows[0]["state"], "extra-mirrors");
+        assert_eq!(
+            rows[0]["mirrors"][0]["remote_address"],
+            "ssh://192.0.2.6/org/new.git"
+        );
     }
 
     #[test]
@@ -694,6 +724,36 @@ mod tests {
     }
 
     #[test]
+    fn two_mirrors_on_one_repository_keep_the_wanted_one_and_never_stop_the_others() {
+        let mut forge = Forge::default()
+            .repo(1, "org/two", false, false)
+            .repo(2, "org/next", false, false);
+        forge.mirror("org/two", "ssh://192.0.2.6/org/old.git", "10m0s");
+        forge.mirror("org/two", "ssh://192.0.2.6/org/two.git", "10m0s");
+        forge.mirror("org/next", "ssh://192.0.2.6/org/next.git", "10m0s");
+        let mut host = Host::default();
+        let (rows, incomplete) =
+            reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap();
+        assert!(incomplete && forge.writes.is_empty(), "nothing is deleted");
+        assert_eq!(rows[0]["state"], "extra-mirrors");
+        assert_eq!(
+            rows[0]["mirrors"][0]["remote_address"],
+            "ssh://192.0.2.6/org/old.git"
+        );
+        assert_eq!(
+            (rows[1]["state"].as_str(), rows[2]["state"].as_str()),
+            (Some("current"), Some("current"))
+        );
+        assert!(
+            host.lines
+                .contains(&"admit org/two ssh-ed25519 KEY2".into())
+                && host
+                    .lines
+                    .contains(&"admit org/next ssh-ed25519 KEY3".into())
+        );
+    }
+
+    #[test]
     fn an_empty_repository_alone_is_complete() {
         let mut forge = Forge::default().repo(1, "org/blank", false, false);
         forge.mirror("org/blank", "ssh://192.0.2.6/org/blank.git", "10m0s");
@@ -746,6 +806,6 @@ mod tests {
             &json!({"remote_address":"ssh://192.0.2.6/org/a.git"})
         ));
         assert!(!is_copy_mirror(None, &mirror));
-        assert!(ours(&copy(), &[mirror]).unwrap().is_none());
+        assert!(ours(&copy(), "org/a", &[mirror]).0.is_none());
     }
 }
