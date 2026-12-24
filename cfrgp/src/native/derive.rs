@@ -464,7 +464,7 @@ mod tests {
                     "corbet-infra": {"gitlab": "111", "bitbucket": "CORE"},
                     "corbet-knowledge": {"gitlab": "222", "bitbucket": false},
                     "corbet-new": {"gitlab": "333"},
-                    "julian-corbet": {"gitlab": "444", "bitbucket": false}
+                    "alice": {"gitlab": "444", "bitbucket": false}
                 }
             }
         });
@@ -809,12 +809,12 @@ mod tests {
         run(
             &mut p,
             &[
-                src(50, "julian-corbet/tool", true),
+                src(50, "alice/tool", true),
                 src(51, "corbet-infra/.github", false),
             ],
             &[],
         );
-        let r = row(&p, "julian-corbet/tool");
+        let r = row(&p, "alice/tool");
         assert_eq!(r.destinations.len(), 1);
         assert_eq!(r.destinations[0].namespace, "444");
         assert_eq!(row(&p, "corbet-infra/.github").content, Content::Profile);

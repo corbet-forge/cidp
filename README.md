@@ -56,9 +56,9 @@ cidp contexts .forgejo/workflows/ci.yml .forgejo/workflows/tests.yml
 cidp runners --state-dir DIR [--offline-hours N] [--name PATTERN]... [--remove]
 ```
 
-`--reserved-identity NAME` (every mode that validates; repeatable) names a single-sign-on login of the deployment that is no
-account of the forge: no organization, personal namespace or repository owner may carry it. Nothing is built in; the
-deployment names its own.
+The declaration names them: `personal_namespaces` (users of the forge that own repositories) and `reserved_identities`
+(names that are only a single-sign-on login). Both are required and not empty. A reserved name is refused as organization,
+personal namespace and repository owner; an organization may not take a personal account's name. Nothing is built in.
 
 `plan` and `apply` read the rendered workflows of the repositories whose protection they derive (one listing and one read per
 file, cached in `--state-dir` like the CI probe): `--protection-budget N` (default 400) and `--ci-probe-budget N` (default 160)

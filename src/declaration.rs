@@ -46,6 +46,10 @@ pub struct Declaration {
     pub rule: Option<String>,
     #[serde(default)]
     pub personal_namespaces: Vec<String>,
+    /// Names that are only a login and never an account or organization of the forge: the single-sign-on identities of
+    /// the deployment. Required (`validate`): a missing protection must not look like none needed.
+    #[serde(default)]
+    pub reserved_identities: Vec<String>,
     pub organizations: IndexMap<String, Org>,
     pub repositories: IndexMap<String, Repo>,
     #[serde(default)]

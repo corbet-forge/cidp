@@ -10,7 +10,7 @@ fn run_in(args: &[&str], temp: &tempfile::TempDir) -> (i32, String) {
     let placement = temp.path().join("placement.json");
     std::fs::write(
         &declaration,
-        r#"{"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {"team/tool": {"visibility": "public"}, "team/a": {"visibility": "public"}, "team/b": {"visibility": "public"}}}"#,
+        r#"{"schema": 1, "personal_namespaces": ["alice"], "reserved_identities": ["sso-alice"], "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {"team/tool": {"visibility": "public"}, "team/a": {"visibility": "public"}, "team/b": {"visibility": "public"}}}"#,
     )
     .unwrap();
     std::fs::write(&placement, r#"{"repositories": []}"#).unwrap();
@@ -205,7 +205,7 @@ fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
     let placement = temp.path().join("placement.json");
     std::fs::write(
         &declaration,
-        r#"{"schema": 1, "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {"team/tool": {"visibility": "public"}, "team/a": {"visibility": "public"}, "team/b": {"visibility": "public"}}}"#,
+        r#"{"schema": 1, "personal_namespaces": ["alice"], "reserved_identities": ["sso-alice"], "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {"team/tool": {"visibility": "public"}, "team/a": {"visibility": "public"}, "team/b": {"visibility": "public"}}}"#,
     )
     .unwrap();
     std::fs::write(&placement, r#"{"repositories": []}"#).unwrap();
@@ -472,7 +472,7 @@ fn a_repeated_read_is_said_on_stderr_and_the_run_says_its_files() {
     let token = temp.path().join("token");
     std::fs::write(
         &declaration,
-        r#"{"schema": 1, "organizations": {}, "repositories": {}}"#,
+        r#"{"schema": 1, "personal_namespaces": ["alice"], "reserved_identities": ["sso-alice"], "organizations": {}, "repositories": {}}"#,
     )
     .unwrap();
     std::fs::write(&placement, r#"{"repositories": []}"#).unwrap();

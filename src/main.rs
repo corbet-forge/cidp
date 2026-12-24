@@ -155,10 +155,6 @@ struct Cli {
     /// Whether --secrets was given on the command line (set after parsing; the variable and the default do not count)
     #[arg(skip)]
     secrets_explicit: bool,
-    /// A single-sign-on identity of the deployment: a login that is no account of the forge, so no organization,
-    /// personal namespace or repository owner may carry it (repeatable)
-    #[arg(long, value_name = "NAME")]
-    reserved_identity: Vec<String>,
     /// plan, apply: only these repositories (owner/repo), nothing else
     #[arg(long, num_args = 1.., value_name = "OWNER/REPO")]
     only: Vec<String>,
@@ -363,8 +359,7 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    if let Err(e) = validate::validate_with(&declaration, Some(&placement), &cli.reserved_identity)
-    {
+    if let Err(e) = validate::validate(&declaration, Some(&placement)) {
         return fail(e);
     }
     // `--only` names are looked up before the first request to the forge. A name neither the declaration nor the

@@ -32,6 +32,16 @@ pub(crate) fn declaration() -> Value {
 }
 
 pub(crate) fn parse(value: &Value) -> Result<Declaration, String> {
+    let mut value = value.clone();
+    // the two lists every declaration must carry, where a case does not state them itself
+    if let Some(object) = value.as_object_mut() {
+        object
+            .entry("personal_namespaces")
+            .or_insert_with(|| json!(["alice"]));
+        object
+            .entry("reserved_identities")
+            .or_insert_with(|| json!(["sso-alice"]));
+    }
     Declaration::parse(&value.to_string())
 }
 
@@ -1316,16 +1326,56 @@ fn a_failure_of_the_forge_is_an_error_not_a_plan() {
     assert!(failure.0.contains("500"), "{failure}");
 }
 
+/// A declaration that reserves `sso-alice`, with the personal account `alice`; `change` puts a name somewhere.
+fn reserving(change: impl FnOnce(&mut Value)) -> Value {
+    let mut d = json!({"schema": 1, "personal_namespaces": ["alice"], "reserved_identities": ["sso-alice"],
+        "organizations": {"team": {"id": 7, "visibility": "public"}}, "repositories": {}});
+    change(&mut d);
+    d
+}
+
 #[test]
-fn a_reserved_identity_is_what_the_deployment_names_and_nothing_is_built_in() {
-    let mut d = declaration();
-    d["repositories"]["sso-alice/x"] = json!({"visibility": "public"});
-    d["personal_namespaces"] = json!(["alice", "sso-alice"]);
-    let parsed = parse(&d).unwrap();
-    // No reserved identity: the name is an ordinary personal namespace.
-    crate::validate::validate_with(&parsed, None, &[]).unwrap();
-    // Named reserved: it may be neither a namespace nor an owner.
-    let message =
-        crate::validate::validate_with(&parsed, None, &["sso-alice".to_owned()]).unwrap_err();
-    assert!(message.contains("Personal namespaces"), "{message}");
+fn a_reserved_name_is_no_organization() {
+    for name in ["sso-alice", "SSO-Alice"] {
+        let d = reserving(|d| d["organizations"][name] = json!({"id": 8, "visibility": "public"}));
+        refused(&d, "Personal namespaces");
+    }
+}
+
+#[test]
+fn a_reserved_name_is_no_personal_namespace() {
+    let d = reserving(|d| d["personal_namespaces"] = json!(["alice", "sso-alice"]));
+    refused(&d, "Personal namespaces");
+}
+
+#[test]
+fn a_reserved_name_owns_no_repository() {
+    let d = reserving(|d| d["repositories"]["sso-alice/x"] = json!({"visibility": "public"}));
+    refused(&d, "personal repositories belong under alice");
+}
+
+#[test]
+fn the_personal_account_is_no_organization() {
+    let d = reserving(|d| d["organizations"]["alice"] = json!({"id": 8, "visibility": "public"}));
+    refused(&d, "Personal namespaces");
+}
+
+#[test]
+fn a_declaration_without_either_list_is_refused() {
+    for field in ["personal_namespaces", "reserved_identities"] {
+        for value in [None, Some(json!([]))] {
+            let mut d = reserving(|_| ());
+            match value {
+                Some(empty) => d[field] = empty,
+                None => {
+                    d.as_object_mut().unwrap().remove(field);
+                }
+            }
+            // read as `main` reads it, without the helper that adds the lists
+            let read = Declaration::parse(&d.to_string()).unwrap();
+            let message = validate(&read, None).unwrap_err();
+            assert!(message.contains(field), "{field}: {message}");
+        }
+    }
+    crate::validate::validate(&parse(&reserving(|_| ())).unwrap(), None).unwrap();
 }

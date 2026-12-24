@@ -224,23 +224,25 @@ fn check_moved_audience(
     Ok(())
 }
 
-/// The tests' deployment reserves one single-sign-on identity, `sso-alice`.
-#[cfg(test)]
 pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Result<()> {
-    validate_with(declaration, placement, &["sso-alice".to_owned()])
-}
-
-/// [`validate`] with the single-sign-on identities of the deployment (`--reserved-identity`): names that are only a
-/// login and never an account of the forge, so no organization, personal namespace or repository owner may take one.
-pub fn validate_with(
-    declaration: &Declaration,
-    placement: Option<&Placement>,
-    reserved: &[String],
-) -> Result<()> {
     if declaration.schema != 1 {
         return Err("Unsupported declaration schema".into());
     }
     let personal = &declaration.personal_namespaces;
+    let reserved = &declaration.reserved_identities;
+    for (field, list) in [
+        ("personal_namespaces", personal),
+        ("reserved_identities", reserved),
+    ] {
+        let mut seen = HashSet::new();
+        if list.is_empty() || !list.iter().all(|n| name_ok(n) && seen.insert(n)) {
+            return Err(format!(
+                "The declaration needs {field}: a list of distinct names, not empty"
+            ));
+        }
+    }
+    // A forge takes a name in any case for the same account.
+    let among = |list: &[String], name: &str| list.iter().any(|n| n.eq_ignore_ascii_case(name));
     let (orgs, repos) = (&declaration.organizations, &declaration.repositories);
     if let Some(priority) = &declaration.priority_orgs {
         // `null` arrives here as a value (the field keeps what was written) and
@@ -260,8 +262,8 @@ pub fn validate_with(
     // neither, so it may be no organization, no personal namespace and own no repository here.
     if orgs
         .keys()
-        .any(|o| personal.iter().any(|p| p == o) || reserved.iter().any(|r| r == o))
-        || personal.iter().any(|p| reserved.iter().any(|r| r == p))
+        .any(|o| among(personal, o) || among(reserved, o))
+        || personal.iter().any(|p| among(reserved, p))
     {
         return Err("Personal namespaces cannot be Forgejo organizations".into());
     }
@@ -368,7 +370,7 @@ pub fn validate_with(
             return Err(format!("Invalid repository name: {name}"));
         }
         let owner = name.split('/').next().unwrap_or_default();
-        if reserved.iter().any(|r| r == owner) {
+        if among(reserved, owner) {
             return Err(format!(
                 "Forgejo personal repositories belong under {}: {name}",
                 personal.join(", ")
