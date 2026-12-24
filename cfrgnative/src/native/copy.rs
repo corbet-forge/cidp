@@ -323,12 +323,13 @@ pub fn reconcile(
             admissions.push(format!("admit {} {key}", repo.path));
         }
         // A repository without a commit cannot be pushed: its mirror stays and is reported as `empty`, never as a failure
-        // and never as incomplete (this function sets `incomplete` only for work left undone, not for a mirror's own error).
+        // and never as incomplete. Any other error of a mirror means the copy does not hold what the source holds.
         let state = if is_empty_error(&mirror) && matches!(state, "current" | "interval-drift") {
             "empty"
         } else {
             state
         };
+        incomplete |= state != "empty" && status(&mirror)["has_error"] == true;
         report.push(row(state, Some(&mirror)));
     }
     // The summary counts empty repositories apart, so a real mirror failure is not hidden among them.
@@ -672,8 +673,8 @@ mod tests {
         let (rows, incomplete) =
             reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap();
         assert!(
-            !incomplete && forge.writes.is_empty(),
-            "the mirror stays untouched"
+            incomplete && forge.writes.is_empty(),
+            "a mirror's error makes the pass incomplete; the mirror stays untouched"
         );
         let states: Vec<_> = rows.iter().map(|r| r["state"].as_str().unwrap()).collect();
         assert_eq!(states, ["current", "empty", "current", "summary"]);
@@ -690,6 +691,26 @@ mod tests {
             host.lines.iter().any(|l| l.starts_with("admit org/blank ")),
             "its key is still admitted"
         );
+    }
+
+    #[test]
+    fn an_empty_repository_alone_is_complete() {
+        let mut forge = Forge::default().repo(1, "org/blank", false, false);
+        forge.mirror("org/blank", "ssh://192.0.2.6/org/blank.git", "10m0s");
+        forge.fail(
+            "org/blank",
+            "push failed: No refs in common and none specified",
+        );
+        let (_, incomplete) = reconcile(
+            &copy(),
+            &source(),
+            &mut forge,
+            &mut Host::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(!incomplete);
     }
 
     #[test]
