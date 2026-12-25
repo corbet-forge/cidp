@@ -4,12 +4,15 @@
 //! interval as a safety net). cfrg only provisions: before a mirror exists it
 //! makes the bare repository (and the wiki twin the mirror's wiki probe must
 //! find), after Forgejo created the mirror it admits the public key Forgejo
-//! generated. Both go through the receiver's admin channel, one command per
-//! line (`ensure`, `admit`), so cfrg never needs a shell, a file system or a
+//! generated, at once for a mirror it just made. Both go through the receiver's
+//! admin channel, one command per line (`ensure`, `admit`), so cfrg never needs a shell, a file system or a
 //! provider API on the receiving side. Every step is idempotent, so a pass that
 //! stopped halfway is finished by the next one.
 use cfgj::native::{duration_seconds, list_repositories, status, wiki_exists, Mirrors};
-use cfrgf::{endpoint::Endpoint, http::Transport};
+use cfrgf::{
+    endpoint::Endpoint,
+    http::{expect, Auth, Request, Transport},
+};
 use cfrgl::{process::Runner, Result};
 use cfrgp::native::{Content, Copy, Repository};
 use serde_json::{json, Value};
@@ -198,6 +201,64 @@ fn interval_only(copy: &Copy, path: &str, mirror: &Value) -> bool {
     }
 }
 
+/// What the copy pass asks for in one page of a listing.
+const PAGE: u64 = 50;
+
+fn forge_get(io: &mut dyn Transport, source: &Endpoint, path: String) -> Result<Value> {
+    expect(
+        io.send(Request {
+            endpoint: source.clone(),
+            auth: Auth::Token,
+            method: "GET",
+            path,
+            body: None,
+            scope: format!("{}/api", source.origin),
+            creation: false,
+        })?,
+        &[200],
+    )
+}
+
+/// How many rows make a page full: what is asked for, or less where the server caps a page below that.
+/// `None` when the server does not say; then only an empty page ends a listing.
+fn full_page(io: &mut dyn Transport, source: &Endpoint) -> Option<u64> {
+    let settings = forge_get(io, source, "/api/v1/settings/api".into()).ok()?;
+    let cap = settings["max_response_items"].as_u64()?;
+    Some(cap.min(PAGE))
+}
+
+/// The push mirrors of one repository. A page that is not full is the last one.
+fn list_mirrors(
+    io: &mut dyn Transport,
+    source: &Endpoint,
+    path: &str,
+    full_page: Option<u64>,
+) -> Result<Vec<Value>> {
+    cfrgf::endpoint::path(path, false)?;
+    let mut result: Vec<Value> = Vec::new();
+    for page in 1..=20 {
+        let value = forge_get(
+            io,
+            source,
+            format!("/api/v1/repos/{path}/push_mirrors?limit={PAGE}&page={page}"),
+        )?;
+        let values = value.as_array().ok_or("Malformed Forgejo mirror list")?;
+        for value in values {
+            let name = value["remote_name"]
+                .as_str()
+                .ok_or("Missing mirror remote name")?;
+            if result.iter().any(|old| old["remote_name"] == name) {
+                return Err("Repeated mirror page".into());
+            }
+            result.push(value.clone());
+        }
+        if values.is_empty() || full_page.is_some_and(|full| (values.len() as u64) < full) {
+            return Ok(result);
+        }
+    }
+    Err("Forgejo mirror pagination bound exceeded".into())
+}
+
 /// One pass over every repository of the source. Returns the report rows and
 /// whether anything is still missing.
 pub fn reconcile(
@@ -242,117 +303,152 @@ pub fn reconcile(
             fresh_twin[i] = answer == "ok wiki-created";
         }
     }
+    let full_page = full_page(io, source);
+    // The keys of mirrors that were there already: admitted again in one go at the end.
     let mut admissions = Vec::new();
-    for (repo, fresh_twin) in repositories.iter().zip(fresh_twin) {
-        let row = |state: &str, mirror: Option<&Value>| {
-            let mut row = json!({"source":repo.path, "destination":copy.address(&repo.path), "state":state, "wiki":repo.has_wiki});
-            if let Some(m) = mirror {
-                row["mirror"] = status(m);
-            }
-            row
-        };
-        let declared = Repository {
-            path: repo.path.clone(),
-            source_id: repo.id,
-            private: false,
-            default_branch: repo.default_branch.clone(),
-            content: Content::NativeGit,
-            hold: None,
-            destinations: Vec::new(),
-            org_map: Default::default(),
-        };
-        let api = Mirrors {
-            endpoint: source,
-            repository: &declared,
-        };
-        let mirrors = api.list(io)?;
-        let (kept, rest) = ours(copy, &repo.path, &mirrors);
-        let mut mirror = kept.cloned();
-        let extra: Vec<Value> = rest
-            .iter()
-            .map(|m| json!({"remote_name":m["remote_name"], "remote_address":m["remote_address"]}))
-            .collect();
-        if !extra.is_empty() {
-            eprintln!(
-                "cfrg copy: {}: more than one mirror to the copy host; one is kept in use, the others need a repair",
-                repo.path
-            );
-            report.push(json!({"source":repo.path, "state":"extra-mirrors", "mirrors":extra}));
-            incomplete = true;
-        }
-        // An archived repository refuses a new push mirror. It cannot change, so
-        // its copy is seeded once and verified; an existing mirror keeps working.
-        if repo.archived && mirror.is_none() {
-            report.push(row("archived", None));
-            continue;
-        }
-        // A wiki twin made just now cannot have been probed by a mirror that
-        // already exists: Forgejo configures the wiki remote only at creation.
-        // An interval difference alone never replaces a mirror (a replacement means a new key): it is reported, nothing else.
-        let drift = mirror
-            .as_ref()
-            .is_some_and(|m| interval_only(copy, &repo.path, m));
-        let replace = mirror.as_ref().is_some_and(|m| {
-            (!current(copy, &repo.path, m) && !interval_only(copy, &repo.path, m))
-                || (fresh_twin && repo.has_wiki)
-        });
-        let mut state = if drift && !replace {
-            "interval-drift"
-        } else {
-            "current"
-        };
-        if replace && repo.archived {
-            // Forgejo refuses a new mirror on an archived repository, and an archived repository does not change: a stale or
-            // old-host mirror on it is not repaired every night. Reported (never planned, never incomplete); its copy stays as it was.
-            let mut archived = row("archived", mirror.as_ref());
-            archived["reason"] = json!("archived: its mirror differs from the wanted one and cannot be replaced; the copy stays as it was when the repository was archived");
-            report.push(archived);
-            continue;
-        }
-        if replace {
-            if !write {
-                report.push(row("replace-planned", mirror.as_ref()));
+    let pass = (|| -> Result<()> {
+        for (repo, fresh_twin) in repositories.iter().zip(fresh_twin) {
+            let row = |state: &str, mirror: Option<&Value>| {
+                let mut row = json!({"source":repo.path, "destination":copy.address(&repo.path), "state":state, "wiki":repo.has_wiki});
+                if let Some(m) = mirror {
+                    row["mirror"] = status(m);
+                }
+                row
+            };
+            let declared = Repository {
+                path: repo.path.clone(),
+                source_id: repo.id,
+                private: false,
+                default_branch: repo.default_branch.clone(),
+                content: Content::NativeGit,
+                hold: None,
+                destinations: Vec::new(),
+                org_map: Default::default(),
+            };
+            let api = Mirrors {
+                endpoint: source,
+                repository: &declared,
+            };
+            let mirrors = list_mirrors(io, source, &repo.path, full_page)?;
+            let (kept, rest) = ours(copy, &repo.path, &mirrors);
+            let mut mirror = kept.cloned();
+            let extra: Vec<Value> = rest
+                .iter()
+                .map(|m| json!({"remote_name":m["remote_name"], "remote_address":m["remote_address"]}))
+                .collect();
+            if !extra.is_empty() {
+                eprintln!(
+                    "cfrg copy: {}: more than one mirror to the copy host; one is kept in use, the others need a repair",
+                    repo.path
+                );
+                report.push(json!({"source":repo.path, "state":"extra-mirrors", "mirrors":extra}));
                 incomplete = true;
+            }
+            // An archived repository refuses a new push mirror. It cannot change, so
+            // its copy is seeded once and verified; an existing mirror keeps working.
+            if repo.archived && mirror.is_none() {
+                report.push(row("archived", None));
                 continue;
             }
-            let old = mirror.take().ok_or("Missing mirror")?;
-            api.delete(
-                io,
-                old["remote_name"].as_str().ok_or("Missing remote name")?,
-            )?;
-            state = "replaced";
-        }
-        if mirror.is_none() {
-            if !write {
-                report.push(row("create-planned", None));
-                incomplete = true;
+            // A wiki twin made just now cannot have been probed by a mirror that
+            // already exists: Forgejo configures the wiki remote only at creation.
+            // An interval difference alone never replaces a mirror (a replacement means a new key): it is reported, nothing else.
+            let drift = mirror
+                .as_ref()
+                .is_some_and(|m| interval_only(copy, &repo.path, m));
+            let replace = mirror.as_ref().is_some_and(|m| {
+                (!current(copy, &repo.path, m) && !interval_only(copy, &repo.path, m))
+                    || (fresh_twin && repo.has_wiki)
+            });
+            let mut state = if drift && !replace {
+                "interval-drift"
+            } else {
+                "current"
+            };
+            if replace && repo.archived {
+                // Forgejo refuses a new mirror on an archived repository, and an archived repository does not change: a stale or
+                // old-host mirror on it is not repaired every night. Reported (never planned, never incomplete); its copy stays as it was.
+                let mut archived = row("archived", mirror.as_ref());
+                archived["reason"] = json!("archived: its mirror differs from the wanted one and cannot be replaced; the copy stays as it was when the repository was archived");
+                report.push(archived);
                 continue;
             }
-            mirror =
-                Some(api.create_ssh(io, &copy.push_address(&repo.path), copy.interval_seconds)?);
-            if state == "current" {
-                state = "created";
+            if replace {
+                if !write {
+                    report.push(row("replace-planned", mirror.as_ref()));
+                    incomplete = true;
+                    continue;
+                }
+                let old = mirror.take().ok_or("Missing mirror")?;
+                api.delete(
+                    io,
+                    old["remote_name"].as_str().ok_or("Missing remote name")?,
+                )?;
+                state = "replaced";
             }
+            let new_key = mirror.is_none();
+            if new_key {
+                if !write {
+                    report.push(row("create-planned", None));
+                    incomplete = true;
+                    continue;
+                }
+                mirror = Some(api.create_ssh(
+                    io,
+                    &copy.push_address(&repo.path),
+                    copy.interval_seconds,
+                )?);
+                if state == "current" {
+                    state = "created";
+                }
+            }
+            let mirror = mirror.ok_or("Missing mirror")?;
+            if write {
+                // The key type and the key, without any comment.
+                let key = mirror["public_key"]
+                    .as_str()
+                    .map(|k| k.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+                    .filter(|k| !k.is_empty())
+                    .ok_or("Mirror without a public key")?;
+                let admission = format!("admit {} {key}", repo.path);
+                if new_key {
+                    // Until its key is admitted the copy host refuses this mirror, so this cannot wait for the others.
+                    receiver.send(&[admission])?;
+                    // The push Forgejo tried at creation came before the key. Its endpoint pushes every mirror of
+                    // the repository, so it is asked only where this one is the only one there is.
+                    let alone = mirrors
+                        .iter()
+                        .all(|m| kept.is_some_and(|k| k["remote_name"] == m["remote_name"]));
+                    if alone {
+                        if let Err(error) = api.sync_now(io) {
+                            // A push can be asked for again any time: nothing is left uncertain.
+                            io.resolve(&format!("{}/api", source.origin))?;
+                            eprintln!("cfrg copy: {}: no push asked for: {error}", repo.path);
+                        }
+                    }
+                } else {
+                    admissions.push(admission);
+                }
+            }
+            // A repository without a commit cannot be pushed: its mirror stays and is reported as `empty`, never as a failure
+            // and never as incomplete. Any other error of a mirror means the copy does not hold what the source holds.
+            let state = if is_empty_error(&mirror) && matches!(state, "current" | "interval-drift")
+            {
+                "empty"
+            } else {
+                state
+            };
+            incomplete |= state != "empty" && status(&mirror)["has_error"] == true;
+            report.push(row(state, Some(&mirror)));
         }
-        let mirror = mirror.ok_or("Missing mirror")?;
-        if write {
-            // The key type and the key, without any comment.
-            let key = mirror["public_key"]
-                .as_str()
-                .map(|k| k.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
-                .filter(|k| !k.is_empty())
-                .ok_or("Mirror without a public key")?;
-            admissions.push(format!("admit {} {key}", repo.path));
+        Ok(())
+    })();
+    if let Err(error) = pass {
+        // The pass ends here; what was collected so far is still admitted.
+        if let Err(also) = receiver.send(&admissions) {
+            eprintln!("cfrg copy: the collected keys were not admitted either: {also}");
         }
-        // A repository without a commit cannot be pushed: its mirror stays and is reported as `empty`, never as a failure
-        // and never as incomplete. Any other error of a mirror means the copy does not hold what the source holds.
-        let state = if is_empty_error(&mirror) && matches!(state, "current" | "interval-drift") {
-            "empty"
-        } else {
-            state
-        };
-        incomplete |= state != "empty" && status(&mirror)["has_error"] == true;
-        report.push(row(state, Some(&mirror)));
+        return Err(error);
     }
     // The summary counts empty repositories apart, so a real mirror failure is not hidden among them.
     let count = |f: &dyn Fn(&Value) -> bool| report.iter().filter(|r| f(r)).count();
@@ -370,7 +466,7 @@ pub fn reconcile(
         "errors": failing, "empty": empty, "archived": archived,
         "services": {"srv": {"in_line": in_line, "waiting": empty + archived, "failing": failing}},
     }));
-    // Admit every key on every pass: it is idempotent and heals a keys file that was lost.
+    // Admit every key on every pass (new ones above): it is idempotent and heals a keys file that was lost.
     receiver.send(&admissions)?;
     Ok((report, incomplete))
 }
@@ -379,7 +475,10 @@ pub fn reconcile(
 mod tests {
     use super::*;
     use cfrgf::http::{Request, Response};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::{cell::RefCell, collections::BTreeMap, collections::BTreeSet, rc::Rc};
+
+    /// What reached the forge and the receiver, in the order it did.
+    type Journal = Rc<RefCell<Vec<String>>>;
 
     fn copy() -> Copy {
         serde_json::from_value(json!({"host":"192.0.2.6","user":"mirror","admin_key_env":"K","known_hosts_env":"H","interval_seconds":600})).unwrap()
@@ -399,6 +498,15 @@ mod tests {
         mirrors: BTreeMap<String, Vec<Value>>,
         writes: Vec<String>,
         serial: u32,
+        journal: Journal,
+        /// The server's own page size limit (0: Forgejo's default of 50).
+        page_cap: usize,
+        /// The repository whose mirror list the forge cannot give.
+        broken: Option<String>,
+        /// Asking for a push now fails.
+        no_sync: bool,
+        mirror_reads: Vec<String>,
+        resolved: u32,
     }
     impl Forge {
         fn repo(mut self, id: u64, name: &str, wiki: bool, archived: bool) -> Self {
@@ -421,14 +529,26 @@ mod tests {
         }
     }
     impl Transport for Forge {
+        fn resolve(&mut self, _scope: &str) -> Result<()> {
+            self.resolved += 1;
+            Ok(())
+        }
         fn send(&mut self, request: Request) -> Result<Response> {
             let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
-            let page1 = query.contains("page=1");
+            let page1 = query.ends_with("page=1") || query.contains("page=1&");
+            let cap = if self.page_cap == 0 {
+                50
+            } else {
+                self.page_cap
+            };
             let ok = |body: Value| Ok(Response { status: 200, body });
             if path == "/api/v1/repos/search" {
                 return ok(
                     json!({"ok":true,"data": if page1 { self.repos.clone() } else { Vec::new() }}),
                 );
+            }
+            if path == "/api/v1/settings/api" {
+                return ok(json!({"max_response_items": cap}));
             }
             let rest = path.strip_prefix("/api/v1/repos/").expect("repos route");
             if let Some(name) = rest.strip_suffix("/wiki/pages") {
@@ -441,13 +561,26 @@ mod tests {
                     })
                 };
             }
+            if let Some(name) = rest.strip_suffix("/push_mirrors-sync") {
+                if self.no_sync {
+                    return Err("Native API HTTP 500".into());
+                }
+                self.journal.borrow_mut().push(format!("push {name}"));
+                return ok(Value::Null);
+            }
             if let Some(name) = rest.strip_suffix("/push_mirrors") {
                 return match request.method {
-                    "GET" => ok(json!(if page1 {
-                        self.mirrors.get(name).cloned().unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    })),
+                    "GET" => {
+                        if self.broken.as_deref() == Some(name) {
+                            return Err("the forge is away".into());
+                        }
+                        self.mirror_reads.push(format!("{name}?{query}"));
+                        let page: usize = query.rsplit_once("page=").expect("page").1.parse()?;
+                        let all = self.mirrors.get(name).cloned().unwrap_or_default();
+                        let rows: Vec<Value> =
+                            all.into_iter().skip((page - 1) * cap).take(cap).collect();
+                        ok(json!(rows))
+                    }
                     "POST" => {
                         let body = request.body.expect("body");
                         assert_eq!(body["use_ssh"], true);
@@ -458,6 +591,7 @@ mod tests {
                             .unwrap()
                             .replacen("mirror@", "", 1);
                         self.writes.push(format!("create {name}"));
+                        self.journal.borrow_mut().push(format!("create {name}"));
                         self.mirror(name, &address, "10m0s");
                         ok(self.mirrors[name].last().unwrap().clone())
                     }
@@ -483,12 +617,17 @@ mod tests {
     struct Host {
         twins: BTreeSet<String>,
         lines: Vec<String>,
+        journal: Journal,
     }
     impl Receiver for Host {
         fn send(&mut self, lines: &[String]) -> Result<Vec<String>> {
             let mut answers = Vec::new();
             for line in lines {
                 self.lines.push(line.clone());
+                if line.starts_with("admit ") {
+                    let path = line.split(' ').nth(1).expect("path");
+                    self.journal.borrow_mut().push(format!("admit {path}"));
+                }
                 let words: Vec<&str> = line.split(' ').collect();
                 answers.push(match words[0] {
                     "ensure" if words[3] == "1" && self.twins.insert(words[1].to_string()) => {
@@ -795,6 +934,131 @@ mod tests {
             assert_eq!(rows[1]["state"], "current");
         }
         assert!(forge.writes.is_empty(), "no mirror is replaced or created");
+    }
+
+    fn joined() -> (Forge, Host) {
+        let journal = Journal::default();
+        let forge = Forge {
+            journal: journal.clone(),
+            ..Forge::default()
+        };
+        let host = Host {
+            journal,
+            ..Host::default()
+        };
+        (forge, host)
+    }
+
+    #[test]
+    fn a_new_key_is_admitted_and_pushed_to_before_the_next_repository() {
+        let (forge, mut host) = joined();
+        let mut forge = forge
+            .repo(1, "org/a", false, false)
+            .repo(2, "org/b", false, false);
+        reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap();
+        assert_eq!(
+            *host.journal.borrow(),
+            [
+                "create org/a",
+                "admit org/a",
+                "push org/a",
+                "create org/b",
+                "admit org/b",
+                "push org/b"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_error_at_a_later_repository_loses_neither_a_new_nor_a_collected_key() {
+        let (forge, mut host) = joined();
+        let mut forge = forge
+            .repo(1, "org/kept", false, false)
+            .repo(2, "org/new", false, false)
+            .repo(3, "org/broken", false, false);
+        forge.mirror("org/kept", "ssh://192.0.2.6/org/kept.git", "10m0s");
+        forge.broken = Some("org/broken".into());
+        let error = reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap_err();
+        assert_eq!(error.to_string(), "the forge is away");
+        assert_eq!(
+            host.lines[3..],
+            [
+                "admit org/new ssh-ed25519 KEY2",
+                "admit org/kept ssh-ed25519 KEY1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_push_is_not_asked_for_where_it_would_reach_other_mirrors_and_its_failure_stops_nothing() {
+        let (forge, mut host) = joined();
+        let mut forge =
+            forge
+                .repo(1, "org/shared", false, false)
+                .repo(2, "org/alone", false, false);
+        forge.mirror(
+            "org/shared",
+            "ssh://elsewhere.example/org/shared.git",
+            "8h0m0s",
+        );
+        reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap();
+        assert!(!host.journal.borrow().contains(&"push org/shared".into()));
+        assert!(host.journal.borrow().contains(&"push org/alone".into()));
+
+        let (forge, mut host) = joined();
+        let mut forge = forge
+            .repo(1, "org/a", false, false)
+            .repo(2, "org/b", false, false);
+        forge.no_sync = true;
+        let (_, incomplete) =
+            reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap();
+        assert!(!incomplete);
+        assert_eq!(forge.writes, ["create org/a", "create org/b"]);
+        assert_eq!(
+            forge.resolved, 2,
+            "the failed request blocks no later write"
+        );
+    }
+
+    #[test]
+    fn a_page_that_is_not_full_is_the_last_one_asked_for() {
+        let mut forge = Forge::default().repo(1, "org/a", false, false);
+        forge.mirror("org/a", "ssh://192.0.2.6/org/a.git", "10m0s");
+        reconcile(
+            &copy(),
+            &source(),
+            &mut forge,
+            &mut Host::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(forge.mirror_reads, ["org/a?limit=50&page=1"]);
+
+        // A server that serves fewer rows than asked: its page is full at its own limit.
+        let mut forge = Forge::default().repo(1, "org/a", false, false);
+        forge.page_cap = 2;
+        for other in ["one", "two"] {
+            forge.mirror("org/a", &format!("ssh://{other}.example/a.git"), "8h0m0s");
+        }
+        forge.mirror("org/a", "ssh://192.0.2.6/org/a.git", "10m0s");
+        reconcile(
+            &copy(),
+            &source(),
+            &mut forge,
+            &mut Host::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            forge.writes.is_empty(),
+            "the copy mirror on page 2 is found"
+        );
+        assert_eq!(
+            forge.mirror_reads,
+            ["org/a?limit=50&page=1", "org/a?limit=50&page=2"]
+        );
     }
 
     #[test]
