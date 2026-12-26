@@ -1,6 +1,7 @@
 mod copy;
 mod creds;
 mod derive;
+mod journal;
 mod members;
 mod pace;
 mod protection;
@@ -291,6 +292,7 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
     let contributed_paths = contributed.source_paths();
     let mut io = creds.open(&options.state, options.apply)?;
     io.pace(&placement.source.origin, SOURCE_PACING);
+    journal::restore(options.lag_dir.as_deref(), &mut io.state)?;
     // `--provider copy` runs the copy pass alone; it covers every repository the forge lists, declared or not.
     let copy_only = options.provider.as_deref() == Some("copy");
     // A repository renamed on Forgejo is selected under its old or its new name: the declared row is found by the
@@ -539,7 +541,7 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                             let bb =
                                 bitbucket_creation_dest(&dest, repo, placement.derive.as_ref());
                             let moving = options.apply && options.operation == Operation::Reconcile;
-                            match bitbucket_move(
+                            let step = bitbucket_move(
                                 &mut io,
                                 &api,
                                 repo,
@@ -551,7 +553,10 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                                 moving,
                                 create_ok,
                                 &mut report,
-                            )? {
+                            );
+                            // Also after a failed pass: it may have created the repository already.
+                            journal::save(options.lag_dir.as_deref(), &io.state)?;
+                            match step? {
                                 MoveStep::Stop => {
                                     incomplete = true;
                                     return Ok(());
@@ -2576,7 +2581,7 @@ mod tests {
                     ("GET", "") if !self.new_alive => ok(404, Value::Null),
                     ("GET", "") => ok(
                         200,
-                        json!({"uuid":"{new}","description":"cfrg-transfer-from:{old}","is_private":true,"scm":"git","project":{"key":"CORE"},"full_name":"corbet-archv/corbet.ch","mainbranch":{"name":"main"}}),
+                        json!({"uuid":"{new}","description":self.notes.get("test/description").map_or("cfrg-transfer-from:{old}", String::as_str),"is_private":true,"scm":"git","project":{"key":"CORE"},"full_name":"corbet-archv/corbet.ch","mainbranch":{"name":"main"}}),
                     ),
                     ("POST", "") => {
                         self.new_alive = true;
@@ -2792,6 +2797,62 @@ mod tests {
         assert!(move_in_flight(&world, "{old}"));
         world.note("bitbucket-transfer-done", "{old}", "1").unwrap();
         assert!(!move_in_flight(&world, "{old}"));
+    }
+
+    #[test]
+    fn a_move_cut_off_after_the_creation_knows_its_repository_in_the_next_run() {
+        let (repo, dest) = corbet_ch();
+        let source = cfrgf::endpoint::Endpoint {
+            origin: "https://forge.example".into(),
+            token_env: "F".into(),
+        };
+        let api = cfgj::native::Mirrors {
+            endpoint: &source,
+            repository: &repo,
+        };
+        // The next run: the repository exists, its description was rewritten in between, and the state file is gone.
+        let next_run = |journal: Option<&std::path::Path>| {
+            let mut state = cfrgf::http::State::default();
+            super::journal::restore(journal, &mut state).unwrap();
+            let mut world = World {
+                mirrors: vec![],
+                counter: 0,
+                old_alive: true,
+                new_alive: true,
+                old_refs: vec![("main".into(), "a1".into())],
+                new_refs: vec![],
+                writes: vec![],
+                notes: BTreeMap::from([("test/description".into(), "A project".into())]),
+                restrictions: vec![],
+            };
+            for (old, new) in &state.bitbucket_transfers {
+                world.note("bitbucket-transfer", old, new).unwrap();
+            }
+            let mut report = Vec::new();
+            bitbucket_move(
+                &mut world,
+                &api,
+                &repo,
+                &dest,
+                &dest,
+                "{old}",
+                "corbet-web",
+                &mut vec![],
+                true,
+                true,
+                &mut report,
+            )
+            .unwrap();
+            report.pop().unwrap()["state"].clone()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(next_run(Some(dir.path())), "transfer-blocked");
+        let mut first = cfrgf::http::State::default();
+        first
+            .bitbucket_transfers
+            .insert("{old}".into(), "{new}".into());
+        super::journal::save(Some(dir.path()), &first).unwrap();
+        assert_eq!(next_run(Some(dir.path())), "transfer-pending");
     }
 
     #[test]

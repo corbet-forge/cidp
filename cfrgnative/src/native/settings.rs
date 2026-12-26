@@ -73,6 +73,27 @@ fn absent_state(gate_manages_it: bool) -> &'static str {
     }
 }
 
+/// The repositories the gate's catalogue declares never to be copied to GitHub (`skip_repositories`), in lowercase.
+fn never_copied(catalog: Option<&std::path::Path>) -> Result<Vec<String>> {
+    let Some(path) = catalog else {
+        return Ok(Vec::new());
+    };
+    let catalog: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    Ok(catalog["skip_repositories"]
+        .as_object()
+        .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+        .unwrap_or_default())
+}
+
+/// Whether `description` is the marker by which an unfinished move knows the repository it created: `old` is the
+/// recorded id the move takes away from.
+fn marks_a_move(io: &dyn Transport, old: Option<&str>, description: &str) -> bool {
+    old.is_some_and(|old| {
+        description == cfrgp::native::transfer::bitbucket_marker(old)
+            && io.recorded("bitbucket-transfer-done", old).is_none()
+    })
+}
+
 /// The state of a copy that does not exist, by why: a declared hold first (the owner's word), then an empty primary
 /// (nothing to copy yet), then the GitHub gate; any other missing copy is an `absent` finding.
 fn missing_copy_state(held: bool, primary_empty: bool, gate_manages_it: bool) -> &'static str {
@@ -262,6 +283,7 @@ pub fn run(options: &Options) -> Result<()> {
         }
         None => Vec::new(),
     };
+    let never_copied = never_copied(options.github_gate_catalog.as_deref())?;
     // GitHub organisations the gate expects `flagged`: GitHub refuses App installations there.
     let flagged_orgs = super::flagged_orgs(options.github_gate_catalog.as_deref());
     // Fail closed: a GitHub write needs the write gate's kill switch and pause directory.
@@ -278,6 +300,7 @@ pub fn run(options: &Options) -> Result<()> {
         );
     }
     let mut io = creds.open(&options.state, write)?;
+    super::journal::restore(options.lag_dir.as_deref(), &mut io.state)?;
     let mut book = super::stamps::Stamps::open(
         options
             .stamps
@@ -480,7 +503,9 @@ pub fn run(options: &Options) -> Result<()> {
                         .inspect_err(|_| on_primary = true)?
                         .is_none();
                     let state = missing_copy_state(
-                        excepted,
+                        excepted
+                            || (provider == Provider::Github
+                                && never_copied.contains(&primary.path.to_ascii_lowercase())),
                         empty,
                         // A GitHub copy the gate manages (its catalogue lists it) is created by the gate under its own
                         // budgets: it is waiting for the gate, not a failure.
@@ -533,6 +558,13 @@ pub fn run(options: &Options) -> Result<()> {
                 };
                 let mut wanted = primary.settings.clone();
                 wanted.description = links::copy_description(&primary.settings.description, &facts);
+                // The one exception: a repository an unfinished move created keeps the move's marker.
+                let recorded = dest.and_then(|(_, d)| d.repository_id.as_deref());
+                if let Some(marker) = seen.description.as_ref().filter(|text| {
+                    provider == Provider::Bitbucket && marks_a_move(&io, recorded, text)
+                }) {
+                    wanted.description.clone_from(marker);
+                }
                 let mut plan = settings::plan_with_wiki_repo(provider, &wanted, &seen, wiki_repo);
                 // A copy is archived only once it carries everything the primary has.
                 if plan.changes.iter().any(|c| c.field == Field::Archive) {
@@ -981,6 +1013,38 @@ fn refused(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_repository_declared_never_copied_is_known_from_the_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("gate.json");
+        std::fs::write(&catalog, r#"{"skip_repositories":{"Org/Secrets":"never"}}"#).unwrap();
+        assert_eq!(never_copied(Some(&catalog)).unwrap(), ["org/secrets"]);
+        assert!(never_copied(None).unwrap().is_empty());
+        assert_eq!(
+            missing_copy_state(true, false, false),
+            "held-by-declaration"
+        );
+    }
+
+    #[test]
+    fn the_marker_of_an_unfinished_move_is_not_a_description_to_correct() {
+        struct Notes(bool);
+        impl Transport for Notes {
+            fn send(&mut self, _: cfrgf::http::Request) -> cfrgl::Result<cfrgf::http::Response> {
+                unreachable!()
+            }
+            fn recorded(&self, kind: &str, _: &str) -> Option<String> {
+                (self.0 && kind == "bitbucket-transfer-done").then(|| "1".into())
+            }
+        }
+        let marker = "cfrg-transfer-from:{old}";
+        assert!(marks_a_move(&Notes(false), Some("{old}"), marker));
+        // Done, or the placement already names the new repository: the real description goes on again.
+        assert!(!marks_a_move(&Notes(true), Some("{old}"), marker));
+        assert!(!marks_a_move(&Notes(false), Some("{new}"), marker));
+        assert!(!marks_a_move(&Notes(false), Some("{old}"), "A project"));
+    }
 
     #[test]
     fn a_wiki_server_that_never_answers_does_not_hold_the_pass() {
