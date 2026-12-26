@@ -800,7 +800,11 @@ pub fn run(options: &Options) -> Result<()> {
         pace::Clock::now(&clock),
     );
     if write {
-        lag.save(&lag_file);
+        // Without the saved ages the lag alert below never fires: that is not a complete run.
+        if let Err(error) = lag.save(&lag_file) {
+            eprintln!("lag file {} not written: {error}", lag_file.display());
+            incomplete = true;
+        }
     }
     // A pending correction older than a day is a finding: copies must never lag more than that.
     if oldest > pace::MAX_LAG_SECS {

@@ -113,9 +113,19 @@ pub const MAX_LAG_SECS: u64 = 24 * 3600;
 
 impl Lag {
     pub fn load(path: &std::path::Path) -> Self {
-        let first_seen = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        let read = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|e| e.to_string())
+                .map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+        .unwrap_or_else(|error| {
+            // The ages start again, so the lag alert is late by up to `MAX_LAG_SECS`: it must not be silent.
+            eprintln!("lag file {} not read: {error}", path.display());
+            None
+        });
+        let first_seen = read
             .and_then(|v| v["first_seen"].as_object().cloned())
             .map(|m| {
                 m.into_iter()
@@ -125,11 +135,20 @@ impl Lag {
             .unwrap_or_default();
         Self { first_seen }
     }
-    pub fn save(&self, path: &std::path::Path) {
-        let _ = std::fs::write(
-            path,
-            serde_json::json!({"first_seen": self.first_seen}).to_string(),
-        );
+    /// Written whole: a run that is killed here leaves the former file, not half of one (which would restart every age).
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(
+            &mut temporary,
+            &serde_json::json!({"first_seen": self.first_seen}),
+        )?;
+        temporary.persist(path)?;
+        Ok(())
     }
     /// `pending`: the destination has corrections not yet written. A converged one is forgotten.
     pub fn observe(&mut self, destination: &str, pending: bool, now: u64) {
@@ -290,8 +309,12 @@ mod tests {
         assert!(lag.report(100 + MAX_LAG_SECS + 1).1 > MAX_LAG_SECS);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("lag.json");
-        lag.save(&file);
+        lag.save(&file).unwrap();
         assert_eq!(Lag::load(&file).report(1100), (2, 1000));
+        assert!(
+            lag.save(&file.join("below-a-file")).is_err(),
+            "a lag that was not written is an error"
+        );
         assert_eq!(lag.report_for("github", 1100), (0, 0));
         assert_eq!(Lag::load(&dir.path().join("none")).report(5), (0, 0));
         assert_eq!(lag.first_seen_of("a"), None);
