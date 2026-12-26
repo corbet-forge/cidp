@@ -486,10 +486,10 @@ mod tests {
     #[test]
     fn a_star_stands_for_any_run_of_characters() {
         for (pattern, name, want) in [
-            ("srv-*", "srv-3", true),
-            ("srv-*", "xsrv-3", false),
-            ("srv", "srv-3", false),
-            ("srv-3", "srv-3", true),
+            ("pool-*", "pool-3", true),
+            ("pool-*", "xpool-3", false),
+            ("pool", "pool-3", false),
+            ("pool-3", "pool-3", true),
             ("*-vm-*", "win-vm-1", true),
             ("a*a", "a", false),
             ("*", "anything", true),
