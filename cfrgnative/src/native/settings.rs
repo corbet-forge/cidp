@@ -127,7 +127,10 @@ fn declared_exception(
 /// states (`waiting-for-gate`, `gate-rate-limited`, `gate-kill-switch`) are not findings; the write budget is a pacing limit
 /// that still means copies are out of line, so it stays one until it has drained.
 fn is_finding(state: &str) -> bool {
-    matches!(state, "planned" | "absent" | "write-budget-spent")
+    matches!(
+        state,
+        "planned" | "absent" | "exposed" | "write-budget-spent"
+    )
 }
 
 /// The lag book key of a copy row: `<provider>:<source path>`.
@@ -190,7 +193,7 @@ fn services_digest(rows: &[Value], lag: &pace::Lag, now: u64, stopped: &[&str]) 
                 r["provider"] == service
                     && (matches!(
                         r["state"].as_str().unwrap_or_default(),
-                        "absent" | "error" | "drift"
+                        "absent" | "error" | "drift" | "exposed"
                     ) || not_owned_is_failing(r, lag, now))
             })
             .count();
@@ -228,7 +231,7 @@ fn digest(rows: &[Value]) -> Value {
             .count()
     };
     json!({
-        "errors": in_state(&["error"]),
+        "errors": in_state(&["error", "exposed"]),
         "absent": in_state(&["absent"]),
         "declared": in_state(&["held-by-declaration"]),
         "empty": in_state(&["empty"]),
@@ -570,7 +573,10 @@ pub fn run(options: &Options) -> Result<()> {
                 }
                 let mut plan = settings::plan_with_wiki_repo(provider, &wanted, &seen, wiki_repo);
                 // A copy is archived only once it carries everything the primary has.
-                if plan.changes.iter().any(|c| c.field == Field::Archive) {
+                // One that already is, and is opened to be closed, goes back as it was.
+                if seen.archived != Some(true)
+                    && plan.changes.iter().any(|c| c.field == Field::Archive)
+                {
                     let want = cfgj::native::branch_head(
                         &mut io,
                         &placement.source,
@@ -607,10 +613,15 @@ pub fn run(options: &Options) -> Result<()> {
                     return Ok(row(&primary.path, name, &path, "converged", &plan, None));
                 }
                 count.to_change += 1;
+                // A public copy of a private repository waits for nothing but the GitHub gate's stops.
+                let closing = settings::closes(&plan);
                 let gate_owned = provider == Provider::Github
                     && github_copy_owned(&primary.path, dest.map(|(_, d)| d), &gate_repos);
                 if !write {
                     let mut planned = row(&primary.path, name, &path, "planned", &plan, None);
+                    if closing {
+                        planned["exposed"] = json!(true);
+                    }
                     if provider == Provider::Github {
                         planned["owned"] = json!(gate_owned);
                         planned["paused"] = json!(options
@@ -653,7 +664,12 @@ pub fn run(options: &Options) -> Result<()> {
                                         .is_some_and(|a| a.eq_ignore_ascii_case(&wanted))
                             })
                         }));
-                if !owned {
+                // Not owned by a mirror yet, but a copy the placement declares is ours to close.
+                if !owned && closing && dest.is_some() {
+                    keep_closing(&mut plan);
+                } else if !owned && closing {
+                    return Ok(exposed(&primary.path, name, &path, &plan, "not-owned"));
+                } else if !owned {
                     count.not_owned += 1;
                     let mut not_owned = row(&primary.path, name, &path, "not-owned", &plan, None);
                     if should_own(
@@ -681,7 +697,15 @@ pub fn run(options: &Options) -> Result<()> {
                     budget,
                     gate.spent(),
                 ) {
-                    return Ok(row(&primary.path, name, &path, why, &plan, None));
+                    // A declared hold and the run's write budget do not keep a copy public.
+                    let stopped = refused(options, provider, None, 0, usize::MAX, false);
+                    if !closing {
+                        return Ok(row(&primary.path, name, &path, why, &plan, None));
+                    }
+                    if let Some(why) = stopped {
+                        return Ok(exposed(&primary.path, name, &path, &plan, why));
+                    }
+                    keep_closing(&mut plan);
                 }
                 let mut paced = pace::Paced {
                     inner: &mut io,
@@ -705,6 +729,11 @@ pub fn run(options: &Options) -> Result<()> {
                     // The credential lacks the right to change this copy (R65: the GitHub App holds
                     // `Administration: read`): the row is drift, named by field and wanted value in
                     // `plan`, reported and not failed. The run goes on with the next repository.
+                    Err(error)
+                        if closing && error.to_string().contains(cfrgf::http::REFUSED_MARK) =>
+                    {
+                        return Ok(exposed(&primary.path, name, &path, &plan, "HTTP 403"));
+                    }
                     Err(error) if error.to_string().contains(cfrgf::http::REFUSED_MARK) => {
                         let mut drift = row(&primary.path, name, &path, "drift", &plan, None);
                         drift["refused"] =
@@ -712,6 +741,15 @@ pub fn run(options: &Options) -> Result<()> {
                         return Ok(drift);
                     }
                     // The service's request budget ran out in the middle of this copy: the rest waits for the next run.
+                    Err(error) if closing && error.to_string().contains(pace::BUDGET_MARK) => {
+                        return Ok(exposed(
+                            &primary.path,
+                            name,
+                            &path,
+                            &plan,
+                            "request budget spent",
+                        ));
+                    }
                     Err(error) if error.to_string().contains(pace::BUDGET_MARK) => {
                         return Ok(row(
                             &primary.path,
@@ -725,14 +763,32 @@ pub fn run(options: &Options) -> Result<()> {
                     Err(error) => return Err(error),
                 };
                 count.changed += 1;
-                Ok(row(
-                    &primary.path,
-                    name,
-                    &path,
-                    "applied",
-                    &plan,
-                    Some(serde_json::to_value(applied)?),
-                ))
+                let applied = serde_json::to_value(applied)?;
+                let closed = closing
+                    && applied.as_array().is_some_and(|done| {
+                        done.iter()
+                            .any(|a| a["field"] == "visibility" && a["outcome"] == "applied")
+                    });
+                if closing && !closed {
+                    let mut row = exposed(
+                        &primary.path,
+                        name,
+                        &path,
+                        &plan,
+                        "the forge did not take it",
+                    );
+                    row["applied"] = applied;
+                    return Ok(row);
+                }
+                let mut row = row(&primary.path, name, &path, "applied", &plan, Some(applied));
+                if closed {
+                    eprintln!(
+                        "cfrg settings: CLOSED: {name} {path} was public, {} is private",
+                        primary.path
+                    );
+                    row["closed"] = json!("the copy was public, the repository is private");
+                }
+                Ok(row)
             })();
             match outcome {
                 Ok(value) => {
@@ -742,7 +798,7 @@ pub fn run(options: &Options) -> Result<()> {
                     // The lag book: a copy with corrections not yet written is pending, a converged or written one is forgotten.
                     let key = lag_key(&value);
                     match state {
-                        "planned" | "write-budget-spent" | "gate-rate-limited"
+                        "planned" | "exposed" | "write-budget-spent" | "gate-rate-limited"
                         | "gate-kill-switch" => lag.observe(&key, true, started),
                         // A copy native should own but does not yet is pending too; once it is no longer expected it is forgotten.
                         "not-owned" => lag.observe(&key, value["should_own"] == true, started),
@@ -908,7 +964,7 @@ fn may_be_pending(row: &Value) -> bool {
     match row["state"].as_str() {
         Some(
             "planned" | "write-budget-spent" | "gate-rate-limited" | "gate-kill-switch"
-            | "stopped-by-service" | "error" | "drift",
+            | "stopped-by-service" | "error" | "drift" | "exposed",
         ) => true,
         Some("not-owned") => row["should_own"] == true,
         _ => false,
@@ -916,6 +972,24 @@ fn may_be_pending(row: &Value) -> bool {
 }
 
 /// Whether a copy row lets its repository be stamped: only a copy with nothing left to write or to find out.
+/// Of the changes of a copy that must be closed, only those that close it (and archive it again).
+fn keep_closing(plan: &mut Plan) {
+    plan.changes.retain(|c| {
+        matches!(
+            c.field,
+            Field::Unarchive | Field::Visibility | Field::Archive
+        )
+    });
+}
+
+/// The row of a public copy of a private repository that this run did not close: a finding.
+fn exposed(source: &str, provider: &str, destination: &str, plan: &Plan, why: &str) -> Value {
+    eprintln!("cfrg settings: EXPOSED: {provider} {destination} is public, {source} is private; not closed: {why}");
+    let mut row = row(source, provider, destination, "exposed", plan, None);
+    row["reason"] = json!(why);
+    row
+}
+
 fn good_row(row: &Value) -> bool {
     matches!(
         row["state"].as_str(),
@@ -1138,6 +1212,31 @@ mod tests {
             wiki_max_pushes: 20,
             wiki_push_gap_secs: 2,
         }
+    }
+
+    #[test]
+    fn a_public_copy_of_a_private_repository_is_closed_alone_or_reported() {
+        let change = |field| settings::Change {
+            field,
+            from: json!(null),
+            to: json!(null),
+        };
+        let mut plan = Plan {
+            changes: vec![
+                change(Field::Visibility),
+                change(Field::Description),
+                change(Field::Archive),
+            ],
+            ..Plan::default()
+        };
+        assert!(settings::closes(&plan));
+        keep_closing(&mut plan);
+        let kept: Vec<_> = plan.changes.iter().map(|c| c.field).collect();
+        assert_eq!(kept, [Field::Visibility, Field::Archive]);
+        let row = exposed("o/r", "gitlab", "o/r", &plan, "not-owned");
+        assert_eq!(row["state"], "exposed");
+        assert!(is_finding("exposed") && !good_row(&row) && may_be_pending(&row));
+        assert_eq!(digest(&[row])["errors"], 1);
     }
 
     #[test]

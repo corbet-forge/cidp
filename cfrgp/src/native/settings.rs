@@ -283,18 +283,33 @@ pub fn plan_with_wiki_repo(
         (Some(false), true) => plan.unsupported.push(Field::Archive),
         _ => {}
     }
-    // A copy that stays archived is read-only: any other difference waits for the owner.
+    // A copy that stays archived is read-only: any other difference waits for the owner. All but one: a copy more
+    // visible than its primary is opened for the one change that closes it, and archived again.
     if seen.archived == Some(true) && primary.archived && !plan.changes.is_empty() {
-        for c in plan.changes.drain(..) {
+        let closing = closes(&plan);
+        for c in std::mem::take(&mut plan.changes) {
+            if closing && c.field == Field::Visibility {
+                plan.changes.push(c);
+                continue;
+            }
             plan.held.push(Held {
                 field: c.field,
                 reason: "archived-copy-is-read-only",
                 wanted: c.to,
             });
         }
+        if closing {
+            change(&mut plan, Field::Unarchive, json!(true), json!(false));
+            change(&mut plan, Field::Archive, json!(false), json!(true));
+        }
     }
     plan.changes.sort_by_key(|c| c.field);
     plan
+}
+
+/// Whether the plan takes a copy out of public view. Visibility is only ever changed in that direction.
+pub fn closes(plan: &Plan) -> bool {
+    plan.changes.iter().any(|c| c.field == Field::Visibility)
 }
 
 #[cfg(test)]
@@ -415,6 +430,31 @@ mod tests {
         let plan = plan_for(Provider::Github, &p, &seen);
         assert!(plan.changes.is_empty());
         assert_eq!(plan.held[0].reason, "archived-copy-is-read-only");
+    }
+
+    #[test]
+    fn an_archived_public_copy_of_an_archived_private_primary_is_closed_and_archived_again() {
+        let mut p = primary();
+        p.private = true;
+        p.archived = true;
+        let mut seen = matching();
+        seen.archived = Some(true);
+        seen.description = Some("old".into());
+        for provider in [Provider::Github, Provider::Gitlab] {
+            let plan = plan_for(provider, &p, &seen);
+            let fields: Vec<_> = plan.changes.iter().map(|c| c.field).collect();
+            assert_eq!(
+                fields,
+                [Field::Unarchive, Field::Visibility, Field::Archive],
+                "{provider:?}"
+            );
+            assert!(plan.held.iter().any(|h| h.field == Field::Description));
+        }
+        // Never the other way: a public primary does not open an archived private copy.
+        p.private = false;
+        seen.private = Some(true);
+        let plan = plan_for(Provider::Gitlab, &p, &seen);
+        assert!(plan.changes.is_empty() && !closes(&plan));
     }
 
     #[test]
