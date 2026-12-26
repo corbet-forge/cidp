@@ -10,6 +10,7 @@
 //! | owner (organisation or personal login) | the GitLab namespace and Bitbucket project of `derive.owners[owner]` |
 //! | visibility | `private` of the row; the settings pass (R42) makes every copy match it |
 //! | content | `lfs` when `.gitattributes` routes files through LFS (the copies then carry pointers only, R4), `profile` for `.github`, else `native-git` |
+//! | named `gitlab-profile` | a GitLab copy only |
 //! | declared (by path or source id) | nothing: the declared row overrides the derivation completely, even with no destinations |
 //! | contributed, fork, pull mirror, empty | no row |
 //!
@@ -331,6 +332,10 @@ pub fn resolve(
             let Some(template) = derive.template(provider) else {
                 continue;
             };
+            // GitLab's profile page: its text differs per forge, so it is copied there and nowhere else.
+            if name == "gitlab-profile" && provider != Provider::Gitlab {
+                continue;
+            }
             if profile
                 && derive
                     .profile_providers
@@ -870,6 +875,19 @@ mod tests {
         let out = run(&mut q, &[src(73, "corbet-new/.github", false)], &[]);
         assert_eq!(out.holds.len(), 1);
         assert_eq!(out.holds[0].provider, Provider::Bitbucket);
+    }
+
+    #[test]
+    fn the_gitlab_profile_is_copied_to_gitlab_only() {
+        let mut p = placement(json!([]), json!([]));
+        run(
+            &mut p,
+            &[src(74, "corbet-infra/gitlab-profile", false)],
+            &[],
+        );
+        let profile = row(&p, "corbet-infra/gitlab-profile");
+        assert_eq!(profile.destinations.len(), 1);
+        assert_eq!(profile.destinations[0].provider, Provider::Gitlab);
     }
 
     #[test]
