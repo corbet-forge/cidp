@@ -340,6 +340,7 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
     let mut tally: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     // GitHub transfers: ONE per run, whatever it ends in (the pacing policy); the next one waits in the state file.
     let mut github_transfer_spent = false;
+    let mut stamp_counts = Value::Null;
     let result = (|| -> Result<()> {
         // Contributed projects (operating model R10, R11) have no mirror, and their copies on our forge run no CI of
         // ours: the Actions unit stays off, or the upstream's own workflows would run on our runners. First, so that
@@ -367,7 +368,9 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
             .collect::<Result<Vec<_>>>()?;
         let mut open = None;
         let mut deferred = 0;
-        for turn in book.turns(&rows) {
+        let turns = book.turns(&rows);
+        stamp_counts = book.why(&turns);
+        for turn in turns {
             book.close(open.take(), &report, &mut incomplete, good_row, now()?);
             let declared = wanted[turn.index];
             let late = turn.compare
@@ -1109,7 +1112,11 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
         Ok(())
     });
     if !copy_only {
-        report.push(summary(&report));
+        let mut summed = summary(&report);
+        if !stamp_counts.is_null() {
+            summed["stamps"] = stamp_counts;
+        }
+        report.push(summed);
     }
     Ok((report, incomplete, result))
 }

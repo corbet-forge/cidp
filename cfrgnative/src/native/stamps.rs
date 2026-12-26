@@ -67,6 +67,9 @@ pub struct Stamps {
     file: Option<PathBuf>,
     book: Value,
     salt: String,
+    /// The program and the run's inputs apart, to say which of the two moved.
+    image: String,
+    policy: String,
     listed: BTreeMap<String, String>,
 }
 
@@ -109,14 +112,17 @@ impl Stamps {
                 let program = program();
                 let mut all = vec![program.as_str()];
                 all.extend(inputs);
-                digest(&all)
+                (digest(&all), digest(&[&program]), digest(inputs))
             }
-            None => String::new(),
+            None => Default::default(),
         };
+        let (salt, image, policy) = salt;
         Self {
             file,
             book,
             salt,
+            image,
+            policy,
             listed: BTreeMap::new(),
         }
     }
@@ -163,6 +169,44 @@ impl Stamps {
         }
         turns.sort_by_key(|t| (t.compare, if t.compare { tried(t) } else { 0 }));
         turns
+    }
+
+    /// Why each turn is compared or not, as counts, for the pass's summary: `no_stamp` (never passed wholly good),
+    /// `image` (another program), `policy` (another policy of the run), `repository_changed` (its listing or its row),
+    /// `rolling` (nothing changed, its turn of the seventh). `null` without a book. Call before the first turn starts.
+    pub fn why(&self, turns: &[Turn]) -> Value {
+        if self.file.is_none() {
+            return Value::Null;
+        }
+        let mut counts: BTreeMap<&str, u64> = [
+            "unchanged",
+            "no_stamp",
+            "image",
+            "policy",
+            "repository_changed",
+            "rolling",
+        ]
+        .into_iter()
+        .map(|name| (name, 0))
+        .collect();
+        for turn in turns {
+            let entry = &self.book["repositories"][&turn.key];
+            let why = if !turn.compare {
+                "unchanged"
+            } else if entry["hash"].is_null() {
+                "no_stamp"
+            } else if entry["hash"].as_str() == turn.hash.as_deref() {
+                "rolling"
+            } else if entry["image"] != self.image.as_str() {
+                "image"
+            } else if entry["policy"] != self.policy.as_str() {
+                "policy"
+            } else {
+                "repository_changed"
+            };
+            *counts.entry(why).or_default() += 1;
+        }
+        json!(counts)
     }
 
     /// Whether the last pass over `key` was not good: it failed, left something open or never ended.
@@ -228,6 +272,8 @@ impl Stamps {
             "hash": open.hash.filter(|_| clean),
             "tried": now,
             "rows": rows,
+            "image": self.image,
+            "policy": self.policy,
         });
         self.save();
     }
@@ -504,6 +550,40 @@ mod tests {
             report.iter().any(|r| r["source"] == "o/r2"),
             "the failing repository has no row at all: {report:?}"
         );
+    }
+
+    #[test]
+    fn the_summary_says_why_a_stamp_did_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut io = forge(14);
+        run(dir.path(), &mut io, 1, usize::MAX, "o/r13");
+        io.repositories[9] = item(9, "t1");
+        let why = |io: &mut Recorded, policy: &str| {
+            let mut book = Stamps::open(Some(dir.path()), "test", &[policy]);
+            book.tap(io, &source())
+                .send(get("/api/v1/repos/search?limit=50&page=1"))
+                .unwrap();
+            let rows: Vec<(String, String)> =
+                (0..14).map(|i| (format!("o/r{i}"), "row".into())).collect();
+            book.why(&book.turns(&rows))
+        };
+        assert_eq!(
+            why(&mut io, "policy"),
+            json!({"unchanged":10, "no_stamp":1, "image":0, "policy":0, "repository_changed":1, "rolling":2})
+        );
+        assert_eq!(why(&mut io, "another")["policy"], 13);
+        // Another program wrote the book.
+        let file = dir.path().join("stamps-test.json");
+        let mut book: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for (_, entry) in book["repositories"].as_object_mut().unwrap() {
+            entry["image"] = json!("former");
+            if entry["hash"].is_string() {
+                entry["hash"] = json!("former");
+            }
+        }
+        std::fs::write(&file, book.to_string()).unwrap();
+        assert_eq!(why(&mut io, "policy")["image"], 13);
+        assert_eq!(Stamps::open(None, "test", &[]).why(&[]), Value::Null);
     }
 
     #[test]

@@ -354,7 +354,9 @@ pub fn run(options: &Options) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let mut open = None;
     let mut deferred = 0;
-    for turn in book.turns(&declarations) {
+    let turns = book.turns(&declarations);
+    let stamps = book.why(&turns);
+    for turn in turns {
         book.close(open.take(), &rows, &mut incomplete, good_row, super::now()?);
         let primary = wanted[turn.index];
         let late = turn.compare
@@ -812,6 +814,9 @@ pub fn run(options: &Options) -> Result<()> {
     }
     let mut digest = digest(&rows);
     digest["deferred"] = json!(deferred);
+    if !stamps.is_null() {
+        digest["stamps"] = stamps;
+    }
     digest["pending"] = json!(pending);
     digest["oldest_pending_hours"] = json!(oldest / 3600);
     digest["requests"] = json!(gates.values().map(pace::Gate::used).sum::<u64>());
