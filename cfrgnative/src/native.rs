@@ -1030,6 +1030,20 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                     if stops_the_run(&message) {
                         return Err(error);
                     }
+                    if options.apply && options.operation == Operation::Reconcile {
+                        if let Some(row) = stop_public_mirror(
+                            &mut io,
+                            &api,
+                            &placement.source,
+                            repo,
+                            declared_dest,
+                            &mut mirrors,
+                            &message,
+                        )? {
+                            incomplete = true;
+                            report.push(row);
+                        }
+                    }
                     let destination = repo.destination_path(declared_dest);
                     let flagged = declared_dest.provider == Provider::Github
                         && is_flagged_org(options.github_gate_catalog.as_deref(), &destination);
@@ -2205,6 +2219,49 @@ fn remove_for_replacement(
             json!({"source":repo.path, "destination":destination, "state":"delete-held", "reason":reason}),
         ),
     })
+}
+
+/// The destination check READ a public copy of a private source (`cfrgf::visibility::PRIVATE_TO_PUBLIC`): our push mirror to
+/// that address goes, so that Forgejo stops pushing on its own. The copy itself is not touched. Any other error, an unreadable
+/// copy included, leaves the mirror. Once source or copy is in order, a later pass creates the missing mirror again.
+fn stop_public_mirror(
+    io: &mut dyn Transport,
+    api: &cfgj::native::Mirrors,
+    endpoint: &cfrgf::endpoint::Endpoint,
+    repo: &Repository,
+    declared: &Destination,
+    mirrors: &mut Vec<Value>,
+    error: &str,
+) -> Result<Option<Value>> {
+    if error != cfrgf::visibility::PRIVATE_TO_PUBLIC {
+        return Ok(None);
+    }
+    let mut dest = declared.clone();
+    dest.path = repo.destination_path(declared);
+    let (found, _) = locate(
+        &dest,
+        mirrors,
+        &names(&dest.path, &declared.recorded_path, None),
+    )?;
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    let remote = found["remote_name"].as_str().ok_or("Missing remote name")?;
+    let row = match delete_mirror(io, api, endpoint, repo, remote)? {
+        Deleted::Yes => {
+            mirrors.retain(|m| m["remote_name"] != found["remote_name"]);
+            eprintln!(
+                "{}",
+                json!({"event":"MIRROR-REMOVED-PRIVATE-TO-PUBLIC","source":repo.path,"destination":dest.path,"remote_name":remote,
+                    "action":"the private source had a push mirror to a public copy; the mirror is removed, the copy is not touched and needs a person"})
+            );
+            json!({"source":repo.path, "destination":dest.path, "state":"mirror-removed-private-to-public"})
+        }
+        Deleted::Held(reason) => {
+            json!({"source":repo.path, "destination":dest.path, "state":"delete-held", "reason":reason})
+        }
+    };
+    Ok(Some(row))
 }
 
 enum Deleted {
@@ -3899,6 +3956,76 @@ mod tests {
             "the next repository was still handled"
         );
         assert!(!io.0.actions["me/a"]);
+    }
+
+    #[test]
+    fn only_a_proven_public_copy_costs_the_push_mirror() {
+        struct Deletes(Vec<String>);
+        impl Transport for Deletes {
+            fn resolve(&mut self, _scope: &str) -> Result<()> {
+                Ok(())
+            }
+            fn send(&mut self, r: cfrgf::http::Request) -> Result<cfrgf::http::Response> {
+                self.0.push(format!("{} {}", r.method, r.path));
+                Ok(cfrgf::http::Response {
+                    status: 204,
+                    body: Value::Null,
+                })
+            }
+        }
+        let document = format!(
+            r#"{{"schema":1,"source":{{"origin":"https://forge.example","token_env":"T"}},"repositories":[{{"path":"o/r","source_id":1,"private":true,"default_branch":"main","content":"native-git","hold":null,"destinations":[{}]}}]}}"#,
+            destination_json("gitlab", "")
+        );
+        let placement = Placement::from_document(document.as_bytes()).unwrap();
+        let repo = &placement.repositories[0];
+        let dest = &repo.destinations[0];
+        let api = cfgj::native::Mirrors {
+            endpoint: &placement.source,
+            repository: repo,
+        };
+        let ours = mirror(
+            "remote_mirror_a",
+            &destination_url(dest, &repo.destination_path(dest)),
+        );
+        let other = mirror("remote_mirror_b", "https://elsewhere.example/o/r.git");
+        let mut io = Deletes(Vec::new());
+        let mut mirrors = vec![ours.clone(), other.clone()];
+        for unproven in [
+            "the source is private and the copy's visibility cannot be read",
+            "GitLab destination identity or visibility mismatch",
+            "Native API HTTP 502",
+        ] {
+            let row = stop_public_mirror(
+                &mut io,
+                &api,
+                &placement.source,
+                repo,
+                dest,
+                &mut mirrors,
+                unproven,
+            )
+            .unwrap();
+            assert!(row.is_none(), "{unproven}");
+        }
+        assert!(io.0.is_empty() && mirrors.len() == 2);
+        let row = stop_public_mirror(
+            &mut io,
+            &api,
+            &placement.source,
+            repo,
+            dest,
+            &mut mirrors,
+            cfrgf::visibility::PRIVATE_TO_PUBLIC,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row["state"], "mirror-removed-private-to-public");
+        assert_eq!(
+            io.0,
+            ["DELETE /api/v1/repos/o/r/push_mirrors/remote_mirror_a"]
+        );
+        assert_eq!(mirrors, [other]);
     }
 }
 

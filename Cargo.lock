@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "cbkt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#ffeaf8c6d5327b5437a4ca5fb58d0be865a0a3e8"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -289,7 +289,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfgj"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#ffeaf8c6d5327b5437a4ca5fb58d0be865a0a3e8"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -301,7 +301,7 @@ dependencies = [
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#ffeaf8c6d5327b5437a4ca5fb58d0be865a0a3e8"
 dependencies = [
  "cfrgl",
  "cidf",
@@ -386,7 +386,7 @@ dependencies = [
 [[package]]
 name = "cghb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#ffeaf8c6d5327b5437a4ca5fb58d0be865a0a3e8"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -400,7 +400,7 @@ dependencies = [
 [[package]]
 name = "cglb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#ffeaf8c6d5327b5437a4ca5fb58d0be865a0a3e8"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#ffeaf8c6d5327b5437a4ca5fb58d0be865a0a3e8"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
