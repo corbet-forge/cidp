@@ -94,6 +94,27 @@ impl Git {
         self.runner.run(&self.argv(args), true)
     }
 
+    /// Like [`Git::run_owned`], and a failure says git's exit code and error line. The runner gives a child's stderr to
+    /// nobody, so the shell writes it to a file of this run.
+    fn run_telling(&self, args: &[String]) -> Result<String> {
+        let log = self.runner.root.join("git-stderr");
+        let mut command: Vec<String> = ["/bin/sh", "-c", r#"exec "$@" 2>"$0""#]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        command.push(log.to_string_lossy().into_owned());
+        command.extend(self.argv(args));
+        self.runner.run(&command, true).map_err(|error| {
+            let said = std::fs::read(&log).unwrap_or_default();
+            let status = error.to_string();
+            let status = status.strip_prefix("sh failed: ").unwrap_or(&status);
+            match error_line(&String::from_utf8_lossy(&said)) {
+                Some(line) => failure(format!("git: {status}: {line}")),
+                None => failure(format!("git: {status}")),
+            }
+        })
+    }
+
     pub fn inventory(
         &self,
         url: &str,
@@ -106,7 +127,7 @@ impl Git {
         } else {
             args.extend_from_slice(refs);
         }
-        let text = self.run_owned(&args)?;
+        let text = self.run_telling(&args)?;
         let mut result = BTreeMap::new();
         for line in text.lines() {
             if result.len() >= 4096 || line.len() > 1100 {
@@ -167,6 +188,43 @@ impl Git {
     }
 }
 
+/// The line git's failure is about (its last `fatal:`, else its last line), without credentials: an address loses its
+/// user part and its query.
+fn error_line(said: &str) -> Option<String> {
+    let lines = || said.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = lines()
+        .rfind(|line| line.starts_with("fatal:"))
+        .or_else(|| lines().next_back())?;
+    Some(
+        line.split(' ')
+            .map(without_user)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// One word of an error line: `https://user:secret@host/x?t=1` and `git@host:x` without what names or admits a user.
+fn without_user(word: &str) -> String {
+    let mut word = word.to_string();
+    if let Some(at) = word.rfind('@') {
+        let start = match word.find("://") {
+            Some(scheme) => scheme + 3,
+            None => word
+                .find(|c: char| !matches!(c, '\'' | '"' | '('))
+                .unwrap_or(0),
+        };
+        word.replace_range(start.min(at)..=at, "");
+    }
+    if let Some(query) = word.find('?') {
+        // The quote and what follows it are git's, not the address's.
+        let end = word[query..]
+            .find(['\'', '"'])
+            .map_or(word.len(), |n| query + n);
+        word.replace_range(query..end, "");
+    }
+    word
+}
+
 pub(super) fn supported_ref(name: &str) -> bool {
     name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
 }
@@ -176,4 +234,38 @@ pub(super) fn valid_oid(oid: &str) -> bool {
         && oid
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_read_says_gits_exit_code_and_its_error_line() {
+        let root = tempfile::tempdir().unwrap();
+        let git = Git::new(root.path(), Duration::from_secs(60)).unwrap();
+        // The file transport is not allowed here: git ends without reaching anything.
+        let error = git
+            .inventory("file:///nowhere", &[], true)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "git: exit status: 128: fatal: transport 'file' not allowed"
+        );
+    }
+
+    #[test]
+    fn the_error_line_names_no_user_and_no_secret() {
+        let said = "remote: denied\nfatal: unable to access 'https://bot:s3cret@host.example/a/b.git/?token=t': 403\n";
+        assert_eq!(
+            error_line(said).unwrap(),
+            "fatal: unable to access 'https://host.example/a/b.git/': 403"
+        );
+        assert_eq!(
+            error_line("git@host.example: Permission denied (publickey).\n").unwrap(),
+            "host.example: Permission denied (publickey)."
+        );
+        assert_eq!(error_line("\n"), None);
+    }
 }

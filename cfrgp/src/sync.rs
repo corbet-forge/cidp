@@ -41,6 +41,9 @@ pub struct Replica {
     pub forge: String,
     pub state: State,
     pub reason: &'static str,
+    /// Git's exit code and error line where the replica could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub refs: Vec<Ref>,
     /// Never deleted. Under --all-refs these require an explicit policy decision.
     pub retained_refs: Vec<String>,
@@ -138,6 +141,7 @@ pub fn reconcile(
                 forge: forge.clone(),
                 state: State::Pending,
                 reason: "source-unavailable",
+                detail: None,
                 refs: Vec::new(),
                 retained_refs: Vec::new(),
             })
@@ -315,8 +319,9 @@ fn inspect_replica(
     let selected: Vec<_> = source.keys().cloned().collect();
     let target = match git.inventory(url, &selected, all) {
         Ok(target) => target,
-        Err(_) => {
+        Err(error) => {
             replica.reason = "replica-unavailable";
+            replica.detail = Some(error.to_string());
             return Ok(());
         }
     };
