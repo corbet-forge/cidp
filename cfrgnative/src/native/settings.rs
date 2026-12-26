@@ -73,18 +73,6 @@ fn absent_state(gate_manages_it: bool) -> &'static str {
     }
 }
 
-/// The repositories the gate's catalogue declares never to be copied to GitHub (`skip_repositories`), in lowercase.
-fn never_copied(catalog: Option<&std::path::Path>) -> Result<Vec<String>> {
-    let Some(path) = catalog else {
-        return Ok(Vec::new());
-    };
-    let catalog: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    Ok(catalog["skip_repositories"]
-        .as_object()
-        .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
-        .unwrap_or_default())
-}
-
 /// Whether `description` is the marker by which an unfinished move knows the repository it created: `old` is the
 /// recorded id the move takes away from.
 fn marks_a_move(io: &dyn Transport, old: Option<&str>, description: &str) -> bool {
@@ -283,7 +271,6 @@ pub fn run(options: &Options) -> Result<()> {
         }
         None => Vec::new(),
     };
-    let never_copied = never_copied(options.github_gate_catalog.as_deref())?;
     // GitHub organisations the gate expects `flagged`: GitHub refuses App installations there.
     let flagged_orgs = super::flagged_orgs(options.github_gate_catalog.as_deref());
     // Fail closed: a GitHub write needs the write gate's kill switch and pause directory.
@@ -503,9 +490,7 @@ pub fn run(options: &Options) -> Result<()> {
                         .inspect_err(|_| on_primary = true)?
                         .is_none();
                     let state = missing_copy_state(
-                        excepted
-                            || (provider == Provider::Github
-                                && never_copied.contains(&primary.path.to_ascii_lowercase())),
+                        excepted,
                         empty,
                         // A GitHub copy the gate manages (its catalogue lists it) is created by the gate under its own
                         // budgets: it is waiting for the gate, not a failure.
@@ -1013,19 +998,6 @@ fn refused(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-
-    #[test]
-    fn a_repository_declared_never_copied_is_known_from_the_catalogue() {
-        let dir = tempfile::tempdir().unwrap();
-        let catalog = dir.path().join("gate.json");
-        std::fs::write(&catalog, r#"{"skip_repositories":{"Org/Secrets":"never"}}"#).unwrap();
-        assert_eq!(never_copied(Some(&catalog)).unwrap(), ["org/secrets"]);
-        assert!(never_copied(None).unwrap().is_empty());
-        assert_eq!(
-            missing_copy_state(true, false, false),
-            "held-by-declaration"
-        );
-    }
 
     #[test]
     fn the_marker_of_an_unfinished_move_is_not_a_description_to_correct() {

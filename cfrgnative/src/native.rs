@@ -529,10 +529,14 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                         && !dest.absent
                         && dest.hold.is_none()
                         && !source_held
-                        && dest
-                            .repository_id
-                            .as_deref()
-                            .is_none_or(|id| io.recorded("bitbucket-transfer-by-new", id).is_none())
+                        && dest.repository_id.as_deref().is_none_or(|id| {
+                            io.recorded("bitbucket-transfer-by-new", id).is_none()
+                                || journal::went_elsewhere(
+                                    options.lag_dir.as_deref(),
+                                    id,
+                                    &dest.path,
+                                )
+                        })
                     {
                         if let (Some(old_uuid), Some(old_ws)) = (
                             dest.repository_id.clone(),
@@ -555,7 +559,12 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                                 &mut report,
                             );
                             // Also after a failed pass: it may have created the repository already.
-                            journal::save(options.lag_dir.as_deref(), &io.state)?;
+                            let created = io.recorded("bitbucket-transfer", &old_uuid);
+                            journal::save(
+                                options.lag_dir.as_deref(),
+                                &io.state,
+                                created.as_deref().map(|id| (id, dest.path.as_str())),
+                            )?;
                             match step? {
                                 MoveStep::Stop => {
                                     incomplete = true;
@@ -2851,7 +2860,7 @@ mod tests {
         first
             .bitbucket_transfers
             .insert("{old}".into(), "{new}".into());
-        super::journal::save(Some(dir.path()), &first).unwrap();
+        super::journal::save(Some(dir.path()), &first, None).unwrap();
         assert_eq!(next_run(Some(dir.path())), "transfer-pending");
     }
 
