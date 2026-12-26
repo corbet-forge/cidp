@@ -73,6 +73,21 @@ fn absent_state(gate_manages_it: bool) -> &'static str {
     }
 }
 
+/// The repositories declared never to be copied to GitHub, in lowercase: `never_copy` of the `orgs.json` beside the
+/// gate's catalogue. Without the file or the key, none.
+fn never_copied(catalog: Option<&std::path::Path>) -> Vec<String> {
+    let read = |path: std::path::PathBuf| -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    catalog
+        .and_then(|catalog| read(catalog.parent()?.join("orgs.json")))
+        .and_then(|orgs| orgs["never_copy"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_ascii_lowercase))
+        .collect()
+}
+
 /// Whether `description` is the marker by which an unfinished move knows the repository it created: `old` is the
 /// recorded id the move takes away from.
 fn marks_a_move(io: &dyn Transport, old: Option<&str>, description: &str) -> bool {
@@ -271,6 +286,7 @@ pub fn run(options: &Options) -> Result<()> {
         }
         None => Vec::new(),
     };
+    let never_copied = never_copied(options.github_gate_catalog.as_deref());
     // GitHub organisations the gate expects `flagged`: GitHub refuses App installations there.
     let flagged_orgs = super::flagged_orgs(options.github_gate_catalog.as_deref());
     // Fail closed: a GitHub write needs the write gate's kill switch and pause directory.
@@ -490,7 +506,9 @@ pub fn run(options: &Options) -> Result<()> {
                         .inspect_err(|_| on_primary = true)?
                         .is_none();
                     let state = missing_copy_state(
-                        excepted,
+                        excepted
+                            || (provider == Provider::Github
+                                && never_copied.contains(&primary.path.to_ascii_lowercase())),
                         empty,
                         // A GitHub copy the gate manages (its catalogue lists it) is created by the gate under its own
                         // budgets: it is waiting for the gate, not a failure.
@@ -998,6 +1016,19 @@ fn refused(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_never_copied_repositories_come_from_orgs_json_beside_the_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("gate-config.json");
+        let orgs = dir.path().join("orgs.json");
+        assert!(never_copied(Some(&catalog)).is_empty());
+        std::fs::write(&orgs, r#"{"orgs":{}}"#).unwrap();
+        assert!(never_copied(Some(&catalog)).is_empty());
+        std::fs::write(&orgs, r#"{"orgs":{},"never_copy":["Org/Secrets"]}"#).unwrap();
+        assert_eq!(never_copied(Some(&catalog)), ["org/secrets"]);
+        assert!(never_copied(None).is_empty());
+    }
 
     #[test]
     fn the_marker_of_an_unfinished_move_is_not_a_description_to_correct() {
