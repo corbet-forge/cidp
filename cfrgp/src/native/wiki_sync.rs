@@ -136,6 +136,7 @@ fn git(root: &Path, env: Environment, args: &[&str], secs: u64) -> Result<String
     let mut argv = vec!["git".to_string()];
     argv.extend(args.iter().map(|a| (*a).to_string()));
     Runner::new(root.to_path_buf(), env, Duration::from_secs(secs))?
+        .with_stall_limit(crate::process::STALL)
         .with_stderr_events()
         .without_child_stderr()
         .run(&argv, true)
@@ -146,6 +147,7 @@ fn git_reading_stderr(root: &Path, env: Environment, args: &[&str], secs: u64) -
     let mut argv = vec!["git".to_string()];
     argv.extend(args.iter().map(|a| (*a).to_string()));
     Runner::new(root.to_path_buf(), env, Duration::from_secs(secs))?
+        .with_stall_limit(crate::process::STALL)
         .with_stderr_events()
         .run(&argv, true)
 }

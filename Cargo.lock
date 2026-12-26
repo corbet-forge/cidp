@@ -332,7 +332,7 @@ dependencies = [
 [[package]]
 name = "cfrgl"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#8630706a9e8ac0a408a0ca015e3c4c411f7739f9"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#216bc2056f94f38842359a11d209a897a2854b2b"
 dependencies = [
  "process-wrap",
  "serde_json",
@@ -1875,7 +1875,7 @@ dependencies = [
 [[package]]
 name = "pyjson"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#8630706a9e8ac0a408a0ca015e3c4c411f7739f9"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#216bc2056f94f38842359a11d209a897a2854b2b"
 dependencies = [
  "serde_json",
 ]

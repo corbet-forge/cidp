@@ -16,7 +16,7 @@ use cfrgf::{
 use cfrgl::{process::Runner, Result};
 use cfrgp::native::{Content, Copy, Repository};
 use serde_json::{json, Value};
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{io::Write, path::PathBuf};
 
 /// The receiver's admin channel: command lines in, one answer line per command out.
 pub trait Receiver {
@@ -105,12 +105,9 @@ impl Receiver for Ssh<'_> {
             .into_iter()
             .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
             .collect();
-        let runner = Runner::new(
-            std::env::current_dir()?,
-            environment,
-            Duration::from_secs(600),
-        )?
-        .with_stderr_events();
+        let runner = Runner::new(std::env::current_dir()?, environment, cfrgl::process::STALL)?
+            .with_stall_limit(cfrgl::process::STALL)
+            .with_stderr_events();
         let output = runner.run_bytes_with_input_file(&argv, input.path())?;
         let answers: Vec<String> = String::from_utf8(output)?
             .lines()
