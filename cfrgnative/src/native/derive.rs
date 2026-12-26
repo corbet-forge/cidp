@@ -33,7 +33,8 @@ fn source_of(item: &Value) -> Result<Source> {
             .as_str()
             .ok_or("Missing repository name")?
             .to_string(),
-        private: item["private"] == true,
+        // `internal`: the owner is not public, so neither is the repository (cfrgf::visibility::source_private_in)
+        private: item["private"] == true || item["internal"] == true,
         default_branch: item["default_branch"]
             .as_str()
             .unwrap_or_default()
@@ -530,6 +531,18 @@ mod tests {
             mirror_path("https://github.com/org/old.git", "gitlab.com"),
             None
         );
+    }
+
+    #[test]
+    fn a_public_repository_of_an_owner_that_is_not_public_is_derived_as_private() {
+        let row = |private: bool, internal: bool| {
+            super::source_of(&json!({"id":1,"full_name":"o/r","private":private,"internal":internal,"default_branch":"main"}))
+                .unwrap()
+                .private
+        };
+        assert!(row(false, true));
+        assert!(row(true, false));
+        assert!(!row(false, false));
     }
 
     #[test]
