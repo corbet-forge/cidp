@@ -906,17 +906,19 @@ fn row(
 /// credential; GitHub creates the repository with the first wiki page). Any failure counts as
 /// "not there", so the copy is treated like a private one until a later run sees it.
 fn github_wiki_repo_exists(path: &str) -> bool {
+    wiki_answers(&format!("https://github.com/{path}.wiki.git"), 30)
+}
+
+/// `git ls-remote` of `url` reads it. A server that stops answering for `stall_seconds` ends the read (git alone waits for
+/// good, and the whole pass with it).
+fn wiki_answers(url: &str, stall_seconds: u32) -> bool {
     std::process::Command::new("git")
-        .args([
-            "ls-remote",
-            "--exit-code",
-            "--",
-            &format!("https://github.com/{path}.wiki.git"),
-            "HEAD",
-        ])
+        .args(["ls-remote", "--exit-code", "--", url, "HEAD"])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+        .env("GIT_HTTP_LOW_SPEED_TIME", stall_seconds.to_string())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdin(std::process::Stdio::null())
@@ -974,6 +976,21 @@ fn refused(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_wiki_server_that_never_answers_does_not_hold_the_pass() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x.wiki.git", listener.local_addr().unwrap());
+        // Accepted by the kernel, never answered; the listener lives until the end of the test.
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(wiki_answers(&url, 2)));
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(false),
+            "the read did not give up"
+        );
+        drop(listener);
+    }
 
     #[test]
     fn a_missing_copy_or_a_flagged_organisation_is_not_stamped() {
