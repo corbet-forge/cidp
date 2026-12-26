@@ -267,6 +267,14 @@ pub fn rename(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
     Ok(json!({"complete": !incomplete, "repositories": report}))
 }
 
+/// The spacing of requests to our own forge, for every part of the pass: one read a second (the guard in front of Forgejo
+/// limits browsing per address), a short gap between writes, no creation spacing of a provider.
+const SOURCE_PACING: Pacing = Pacing {
+    read: 1,
+    write: 2,
+    creation: 0,
+};
+
 fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
     let creds = creds::Creds::new(options.credentials_dir.clone());
     let mut placement = creds::placement(&creds, &fs::read(&options.placement)?)?;
@@ -282,6 +290,7 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
     let contributed = cfrgp::contributed::Contributed::from_placement(&placement, &[])?;
     let contributed_paths = contributed.source_paths();
     let mut io = creds.open(&options.state, options.apply)?;
+    io.pace(&placement.source.origin, SOURCE_PACING);
     // `--provider copy` runs the copy pass alone; it covers every repository the forge lists, declared or not.
     let copy_only = options.provider.as_deref() == Some("copy");
     // A repository renamed on Forgejo is selected under its old or its new name: the declared row is found by the
@@ -1079,13 +1088,6 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
             (Operation::Plan | Operation::Status | Operation::Reconcile, false) => false,
             _ => return Ok(()),
         };
-        // Our own forge, reached inside the cluster: one read a second (the guard in front of Forgejo
-        // limits browsing per address), a short gap between writes, no creation spacing of a provider.
-        io.set_pacing(Pacing {
-            read: 1,
-            write: 2,
-            creation: 0,
-        });
         let mut ssh;
         let mut none = copy::NoReceiver;
         let receiver: &mut dyn copy::Receiver = if write {
