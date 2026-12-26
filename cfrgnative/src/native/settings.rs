@@ -631,6 +631,10 @@ pub fn run(options: &Options) -> Result<()> {
                     }
                     return Ok(planned);
                 }
+                // A declared hold wins, over visibility too: nothing is written, a person is told.
+                if let Some(why) = closing.then(|| held_open(hold.as_deref())).flatten() {
+                    return Ok(exposed(&primary.path, name, &path, &plan, &why));
+                }
                 if mirrors_cache.is_none() && provider != Provider::Github {
                     mirrors_cache = Some(match declared {
                         Some(repo) => {
@@ -697,7 +701,7 @@ pub fn run(options: &Options) -> Result<()> {
                     budget,
                     gate.spent(),
                 ) {
-                    // A declared hold and the run's write budget do not keep a copy public.
+                    // The run's write budget does not keep a copy public (a hold was answered above).
                     let stopped = refused(options, provider, None, 0, usize::MAX, false);
                     if !closing {
                         return Ok(row(&primary.path, name, &path, why, &plan, None));
@@ -982,6 +986,11 @@ fn keep_closing(plan: &mut Plan) {
     });
 }
 
+/// Why a public copy of a private repository is left as it is, when a hold is declared for it.
+fn held_open(hold: Option<&str>) -> Option<String> {
+    hold.map(|why| format!("held by declaration: {why}"))
+}
+
 /// The row of a public copy of a private repository that this run did not close: a finding.
 fn exposed(source: &str, provider: &str, destination: &str, plan: &Plan, why: &str) -> Value {
     eprintln!("cfrg settings: EXPOSED: {provider} {destination} is public, {source} is private; not closed: {why}");
@@ -1237,6 +1246,20 @@ mod tests {
         assert_eq!(row["state"], "exposed");
         assert!(is_finding("exposed") && !good_row(&row) && may_be_pending(&row));
         assert_eq!(digest(&[row])["errors"], 1);
+    }
+
+    #[test]
+    fn a_declared_hold_keeps_a_public_copy_as_it_is_and_reports_it() {
+        assert_eq!(held_open(None), None);
+        let why = held_open(Some("hands off until the owner says so")).unwrap();
+        let plan = Plan::default();
+        let row = exposed("o/r", "bitbucket", "o/r", &plan, &why);
+        assert_eq!(
+            row["reason"],
+            "held by declaration: hands off until the owner says so"
+        );
+        assert!(row.get("applied").is_none());
+        assert!(is_finding(row["state"].as_str().unwrap()));
     }
 
     #[test]
