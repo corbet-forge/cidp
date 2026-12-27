@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "cbkt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#54b662dbc2741c7cd88731322e1f74db813c7858"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -290,7 +290,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfgj"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#54b662dbc2741c7cd88731322e1f74db813c7858"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -302,7 +302,7 @@ dependencies = [
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#54b662dbc2741c7cd88731322e1f74db813c7858"
 dependencies = [
  "cfrgl",
  "cidf",
@@ -316,7 +316,7 @@ dependencies = [
 [[package]]
 name = "cfrgg"
 version = "0.5.6"
-source = "git+https://git.corbet.ch/corbet-forge/cidg?branch=main#9013ddf2e8a2d65f09ca4f3bc1454a402114b41f"
+source = "git+https://git.corbet.ch/corbet-forge/cidg?branch=main#1ce205e875d3d5c5cced6590006f79bd43576fb8"
 dependencies = [
  "cevt",
  "cfrgf",
@@ -332,7 +332,7 @@ dependencies = [
 [[package]]
 name = "cfrgl"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#216bc2056f94f38842359a11d209a897a2854b2b"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#57a3782c0fd191926b487369886e9d059c00bf66"
 dependencies = [
  "process-wrap",
  "serde_json",
@@ -376,7 +376,7 @@ dependencies = [
 [[package]]
 name = "cfrgu"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#9fd41fca7ed4410d63b30914559486e3ebcc6ad5"
+source = "git+https://git.corbet.ch/corbet-forge/cidu?branch=main#8de5c2d1b1e59d5692ab3e3d8bc1197c18296bcd"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -387,7 +387,7 @@ dependencies = [
 [[package]]
 name = "cghb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#54b662dbc2741c7cd88731322e1f74db813c7858"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -401,7 +401,7 @@ dependencies = [
 [[package]]
 name = "cglb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#54b662dbc2741c7cd88731322e1f74db813c7858"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -436,7 +436,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#54b662dbc2741c7cd88731322e1f74db813c7858"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -595,7 +595,7 @@ dependencies = [
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#0a4fc29c85e0e8af8dfb9518414ad9de0c0bb43e"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#acacae3157e9c59b90d56c8e1965dc376bd1dff5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1875,7 +1875,7 @@ dependencies = [
 [[package]]
 name = "pyjson"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#216bc2056f94f38842359a11d209a897a2854b2b"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#57a3782c0fd191926b487369886e9d059c00bf66"
 dependencies = [
  "serde_json",
 ]
@@ -2881,9 +2881,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "3.6.0"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
+checksum = "b019e091c7f0b7d69ff216293c10bfaffc2073516b55ee4bb38e897fbed17559"
 dependencies = [
  "base64 0.23.1",
  "flate2",
