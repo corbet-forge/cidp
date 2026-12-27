@@ -118,11 +118,15 @@ fn plain_path(path: &Path) -> Result<String> {
 }
 
 fn ssh_env(key: &Path, known_hosts: &Path) -> Result<Environment> {
-    let command = format!(
+    let mut command = format!(
         "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={}",
         plain_path(key)?,
         plain_path(known_hosts)?
     );
+    for option in crate::native::SSH_KEEPALIVE {
+        command.push_str(" -o ");
+        command.push_str(option);
+    }
     let mut env = git_env(&[
         ("GIT_CONFIG_COUNT", "1".into()),
         ("GIT_CONFIG_KEY_0", "core.hooksPath".into()),
@@ -1091,6 +1095,9 @@ mod tests {
             .to_string_lossy()
             .contains("StrictHostKeyChecking=yes"));
         assert!(command.to_string_lossy().contains("-F /dev/null"));
+        assert!(command
+            .to_string_lossy()
+            .ends_with(" -o ServerAliveInterval=30 -o ServerAliveCountMax=4"));
     }
 
     struct Gitlab {

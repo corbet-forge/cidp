@@ -83,14 +83,13 @@ impl Receiver for Ssh<'_> {
             "GlobalKnownHostsFile=/dev/null",
             "-o",
             "ConnectTimeout=20",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=4",
         ]
         .into_iter()
         .map(String::from)
         .collect();
+        for option in cfrgp::native::SSH_KEEPALIVE {
+            argv.extend(["-o".into(), option.into()]);
+        }
         if let Some(port) = port {
             argv.extend(["-p".into(), port.into()]);
         }
