@@ -224,6 +224,40 @@ fn check_moved_audience(
     Ok(())
 }
 
+/// `licence`: an SPDX expression, `upstream`, or "no licence" (not on a public repository); several projects in one
+/// repository give `{".": <value>, "<folder>": <value>}`.
+fn check_licence(name: &str, value: &Value, visibility: Visibility) -> Result<()> {
+    let by_folder: Vec<(&str, &Value)> = match value.as_object() {
+        Some(map) => map.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+        None => vec![(".", value)],
+    };
+    if !by_folder.iter().any(|(folder, _)| *folder == ".")
+        || !by_folder.iter().all(|(folder, _)| {
+            pattern!("\\.|[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
+                .is_match(folder)
+        })
+    {
+        return Err(format!(
+            "Invalid licence folders (\".\" and relative folders): {name}"
+        ));
+    }
+    for (_, value) in by_folder {
+        let text = value.as_str().unwrap_or_default();
+        if text == "none: private, all rights reserved" {
+            if visibility != Visibility::Private {
+                return Err(format!(
+                    "A public repository cannot have no licence: {name}"
+                ));
+            }
+        } else if text != "upstream"
+            && !pattern!("[A-Za-z0-9.+-]+( (AND|OR|WITH) [A-Za-z0-9.+-]+)*").is_match(text)
+        {
+            return Err(format!("Invalid licence: {name}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Result<()> {
     if declaration.schema != 1 {
         return Err("Unsupported declaration schema".into());
@@ -390,6 +424,7 @@ pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Res
             && entry.moved_from.is_none()
             && entry.signed_push.is_none()
             && entry.derived_protection.is_none()
+            && entry.licence.is_none()
             && entry.settings.is_none()
             && entry.topics.is_none()
             && entry.hooks.is_none()
@@ -489,6 +524,9 @@ pub fn validate(declaration: &Declaration, placement: Option<&Placement>) -> Res
             return Err(format!(
                 "derived_protection can only be false (an opt-out of the derived branch protection): {name}"
             ));
+        }
+        if let Some(licence) = &entry.licence {
+            check_licence(name, licence, entry.visibility)?;
         }
         if let Some(keys) = &entry.deploy_keys {
             for key in keys {

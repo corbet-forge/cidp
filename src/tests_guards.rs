@@ -344,3 +344,28 @@ fn malformed_signed_push_entries_are_refused() {
         refused(&signed_decl(&[("x", entry.clone())]), None, "signed_push");
     }
 }
+
+#[test]
+fn a_licence_is_an_expression_a_word_or_one_per_folder() {
+    let declared = |value: Value, visibility: &str| {
+        let mut d = declaration();
+        d["repositories"]["team/p"] = json!({"visibility": visibility, "licence": value});
+        d
+    };
+    for value in [
+        json!("MIT OR Apache-2.0"),
+        json!("upstream"),
+        json!("none: private, all rights reserved"),
+        json!({".": "FSL-1.1-ALv2", "a/b": "MIT"}),
+    ] {
+        check(&declared(value, "private"), None).unwrap();
+    }
+    for (value, visibility) in [
+        (json!("MIT License"), "private"),
+        (json!({"a": "MIT"}), "private"),
+        (json!({".": "MIT", "../a": "MIT"}), "private"),
+        (json!("none: private, all rights reserved"), "public"),
+    ] {
+        refused(&declared(value, visibility), None, "licence");
+    }
+}

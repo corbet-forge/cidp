@@ -140,6 +140,10 @@ pub struct Repo {
     /// Only `false` is valid: the opt-out of the derived correction of the branch protection.
     #[serde(default, deserialize_with = "present")]
     pub derived_protection: Option<Value>,
+    /// The licence the owner set (one value, or one per folder); the shape is checked by `validate`. Nothing
+    /// reconciles it.
+    #[serde(default, deserialize_with = "present")]
+    pub licence: Option<Value>,
     /// In the order of the file; the allowed keys and their types are checked by `validate`.
     #[serde(default, deserialize_with = "present")]
     pub settings: Option<IndexMap<String, Value>>,
