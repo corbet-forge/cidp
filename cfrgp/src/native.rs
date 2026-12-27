@@ -15,7 +15,7 @@ pub mod transfer;
 pub mod wiki;
 pub mod wiki_sync;
 
-/// What every ssh connection of ours carries: ssh itself ends a dead one, and a slow one is not taken for a stuck one.
+/// What the ssh connections of this crate and cfrgnative carry: ssh itself ends a dead one, and a slow one is not taken for a stuck one.
 pub const SSH_KEEPALIVE: [&str; 2] = ["ServerAliveInterval=30", "ServerAliveCountMax=4"];
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -118,6 +118,11 @@ fn ssh_command(kind: &str, ssh_dir: &Path) -> String {
             "UserKnownHostsFile={}",
             shell_quote(&ssh_dir.join("known_hosts").display().to_string())
         ),
+        // ssh itself ends a dead connection (the values of cfrgp::native::SSH_KEEPALIVE, a crate this one does not need)
+        "-o".to_owned(),
+        "ServerAliveInterval=30".to_owned(),
+        "-o".to_owned(),
+        "ServerAliveCountMax=4".to_owned(),
     ]
     .join(" ")
 }
@@ -1161,7 +1166,7 @@ mod tests {
         // the production command's shape: the key of the kind, strict host checking, the known_hosts of the directory
         assert_eq!(
             ssh_command("gitlab", Path::new("/k")),
-            "ssh -i '/k/gitlab' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/k/known_hosts'"
+            "ssh -i '/k/gitlab' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/k/known_hosts' -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
         );
         let denied = FakeLsRemote::new(128);
         let e = ssh_visibility("gitlab", "a/b", Path::new("/k"), &Opener(Err(404)), &denied)
@@ -1179,7 +1184,7 @@ mod tests {
         // both paths stay one word each (a `'` written `'\\''`); the options are unchanged.
         assert_eq!(
             ssh_command("gitlab", Path::new("/tmp/my keys' dir")),
-            r"ssh -i '/tmp/my keys'\'' dir/gitlab' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/tmp/my keys'\'' dir/known_hosts'"
+            r"ssh -i '/tmp/my keys'\'' dir/gitlab' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/tmp/my keys'\'' dir/known_hosts' -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
         );
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("a'b"), r"'a'\''b'");
