@@ -8,11 +8,12 @@ use cfrgf::{
 };
 use cfrgl::Result;
 use cfrgp::native::{
-    derive::{resolve, routes_lfs, Outcome, Source},
+    derive::{resolve, routes_lfs, Source},
     Placement,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 fn get(io: &mut dyn Transport, endpoint: &Endpoint, path: String) -> Result<cfrgf::http::Response> {
     io.send(Request {
@@ -40,6 +41,7 @@ fn source_of(item: &Value) -> Result<Source> {
             .unwrap_or_default()
             .to_string(),
         empty: item["empty"] == true,
+        updated_at: item["updated_at"].as_str().unwrap_or_default().to_string(),
         fork: item["fork"] == true,
         mirror: item["mirror"] == true,
     })
@@ -283,6 +285,63 @@ fn follow_renames(io: &mut dyn Transport, placement: &mut Placement, from: usize
     found
 }
 
+/// What [`uses_lfs`] answered, kept between runs: the answer can change with a push only, and a push moves the listing's
+/// `updated_at`. One file for all passes; each writes it whole and renames it into place.
+struct LfsMemo {
+    file: Option<PathBuf>,
+    /// By repository id: what the answer was read at, and the answer.
+    known: BTreeMap<u64, (String, bool)>,
+    changed: bool,
+}
+
+impl LfsMemo {
+    fn load(dir: Option<&Path>) -> Self {
+        let file = dir.map(|dir| dir.join("derive-lfs.json"));
+        // A missing or unreadable file only means asking again.
+        let known = file
+            .as_ref()
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            file,
+            known,
+            changed: false,
+        }
+    }
+
+    fn answer(&mut self, source: &Source, ask: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        if source.updated_at.is_empty() {
+            return ask();
+        }
+        let at = format!("{} {}", source.updated_at, source.default_branch);
+        if let Some((known_at, answer)) = self.known.get(&source.id) {
+            if *known_at == at {
+                return Ok(*answer);
+            }
+        }
+        let answer = ask()?;
+        self.known.insert(source.id, (at, answer));
+        self.changed = true;
+        Ok(answer)
+    }
+
+    /// A file that cannot be written is said and costs the next run its requests, nothing else.
+    fn save(&self) {
+        let Some(file) = self.file.as_ref().filter(|_| self.changed) else {
+            return;
+        };
+        let new = file.with_extension(format!("{}.new", std::process::id()));
+        let written = serde_json::to_vec(&self.known)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| std::fs::write(&new, bytes))
+            .and_then(|()| std::fs::rename(&new, file));
+        if let Err(error) = written {
+            eprintln!("{} not written: {error}", file.display());
+        }
+    }
+}
+
 /// Adds the derived rows to `placement` (a no-op without a `derive` policy). `only` limits the pass to one repository
 /// (an event). Returns the report rows: one `derived` row and one `derive-hold` row per owner and provider.
 pub fn apply(
@@ -290,6 +349,7 @@ pub fn apply(
     placement: &mut Placement,
     io: &mut dyn Transport,
     only: Option<&str>,
+    memo_dir: Option<&Path>,
 ) -> Result<Vec<Value>> {
     if placement.derive.is_none() {
         return Ok(Vec::new());
@@ -305,9 +365,13 @@ pub fn apply(
     let listing = list_sources(io, &endpoint, only, only_id)?;
     let organizations = list_organizations(io, &endpoint)?;
     let before = placement.repositories.len();
-    let outcome: Outcome = resolve(placement, &listing, &organizations, &mut |s| {
-        uses_lfs(io, &endpoint, s)
-    })?;
+    let mut memo = LfsMemo::load(memo_dir);
+    let outcome = resolve(placement, &listing, &organizations, &mut |s| {
+        memo.answer(s, || uses_lfs(io, &endpoint, s))
+    });
+    // Also after a pass that was cut off: what was asked is not asked again.
+    memo.save();
+    let outcome = outcome?;
     super::creds::credentialed(creds, placement, before);
     let renames = follow_renames(io, placement, before);
     let mut rows = vec![json!({"state": "derived", "count": outcome.derived.len(),
@@ -452,7 +516,7 @@ mod tests {
         let mut forge = Forge {
             requests: Vec::new(),
         };
-        let rows = apply(&creds, &mut placement, &mut forge, None).unwrap();
+        let rows = apply(&creds, &mut placement, &mut forge, None, None).unwrap();
         // The Bitbucket credential is not mounted here: its destinations are dropped like a declared one's.
         let found: Vec<_> = placement
             .repositories
@@ -506,6 +570,40 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn the_attributes_of_a_repository_are_asked_once_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = |at: &str| {
+            super::source_of(
+                &json!({"id":1,"full_name":"o/r","default_branch":"main","updated_at":at}),
+            )
+            .unwrap()
+        };
+        let mut asked = 0;
+        for (at, lfs) in [("1", false), ("1", false), ("2", true), ("2", true)] {
+            let mut memo = LfsMemo::load(Some(dir.path()));
+            let answer = memo
+                .answer(&source(at), || {
+                    asked += 1;
+                    Ok(at == "2")
+                })
+                .unwrap();
+            memo.save();
+            assert_eq!(answer, lfs, "{at}");
+        }
+        assert_eq!(asked, 2);
+        // Without a time to go by, or without a directory, every pass asks.
+        for (dir, at) in [(Some(dir.path()), ""), (None, "2")] {
+            let mut memo = LfsMemo::load(dir);
+            memo.answer(&source(at), || {
+                asked += 1;
+                Ok(false)
+            })
+            .unwrap();
+        }
+        assert_eq!(asked, 4);
     }
 
     #[test]

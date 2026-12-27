@@ -11,7 +11,13 @@ pub fn run(options: &Options) -> Result<()> {
     let mut placement = super::creds::placement(&creds, &std::fs::read(&options.placement)?)?;
     placement.validate()?;
     let mut io = creds.open(&options.state, options.apply)?;
-    super::derive::apply(&creds, &mut placement, &mut io, None)?;
+    super::derive::apply(
+        &creds,
+        &mut placement,
+        &mut io,
+        None,
+        options.stamps.as_deref(),
+    )?;
     placement.validate()?;
     // ssh refuses a key file the group can read, and a mounted Secret is: a push uses a private copy (0600) of the key and the host pins.
     let private = tempfile::tempdir()?;

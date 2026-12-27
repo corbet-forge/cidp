@@ -21,7 +21,13 @@ pub fn run(options: &Options) -> Result<()> {
     let mut placement = super::creds::placement(&creds, &std::fs::read(&options.placement)?)?;
     placement.validate()?;
     let mut io = creds.open(&options.state, apply)?;
-    super::derive::apply(&creds, &mut placement, &mut io, None)?;
+    super::derive::apply(
+        &creds,
+        &mut placement,
+        &mut io,
+        None,
+        options.stamps.as_deref(),
+    )?;
     placement.validate()?;
     // Our own forge: one read a second.
     io.set_pacing(Pacing {

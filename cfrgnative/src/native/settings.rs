@@ -326,6 +326,7 @@ pub fn run(options: &Options) -> Result<()> {
         // A run for one repository (a placement) derives that row only, as the `native` step does: deriving the whole forge
         // first cost every placement some 25 minutes of reads.
         options.repository.as_deref(),
+        options.stamps.as_deref(),
     )?;
     placement.validate()?;
     let mut rows = Vec::new();

@@ -115,6 +115,8 @@ pub struct Source {
     pub private: bool,
     pub default_branch: String,
     pub empty: bool,
+    /// When the forge last saw the repository change (a push among others); empty when the listing does not say.
+    pub updated_at: String,
     pub fork: bool,
     pub mirror: bool,
 }
@@ -485,6 +487,7 @@ mod tests {
             private,
             default_branch: "main".into(),
             empty: false,
+            updated_at: String::new(),
             fork: false,
             mirror: false,
         }

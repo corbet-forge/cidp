@@ -188,6 +188,7 @@ fn resolve(options: &Options) -> Result<()> {
         &mut placement,
         &mut io,
         options.repository.as_deref(),
+        None,
     )? {
         if row["state"] == "derive-hold" {
             eprintln!("{row}");
@@ -323,6 +324,7 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
             &mut placement,
             &mut book.tap(&mut io, &source),
             selected.as_deref(),
+            options.stamps.as_deref(),
         )?);
         placement.validate()?;
     }

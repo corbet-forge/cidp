@@ -58,7 +58,13 @@ pub fn run(options: &Options) -> Result<()> {
     placement.validate()?;
     let contributed = Contributed::from_placement(&placement, &[])?;
     let mut io = creds.open(&options.state, false)?;
-    super::derive::apply(&creds, &mut placement, &mut io, None)?;
+    super::derive::apply(
+        &creds,
+        &mut placement,
+        &mut io,
+        None,
+        options.stamps.as_deref(),
+    )?;
     placement.validate()?;
     let primaries: BTreeMap<String, cfgj::native::Primary> =
         cfgj::native::list_primaries(&mut io, &placement.source)?
