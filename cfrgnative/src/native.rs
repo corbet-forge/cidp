@@ -820,13 +820,20 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                     let allow_create =
                         !options.existing_only && options.operation != Operation::Rename;
                     let target = match dest.provider {
-                        Provider::Gitlab => cglb::native::ensure_destination_repo(
+                        Provider::Gitlab => match cglb::native::ensure_destination_repo(
                             &mut io,
                             repo,
                             &dest,
                             write,
                             allow_create,
-                        )?,
+                        ) {
+                            // A waiting state, not a failure: GitLab gives the path up when the deletion is done.
+                            Err(error) if error.to_string() == cglb::native::PATH_HELD => {
+                                report.push(json!({"source":repo.path, "destination":dest.path, "provider":dest.provider, "state":"path-held-by-deletion"}));
+                                return Ok(());
+                            }
+                            other => other?,
+                        },
                         Provider::Bitbucket => {
                             let bb =
                                 bitbucket_creation_dest(&dest, repo, placement.derive.as_ref());
